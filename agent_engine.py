@@ -26,6 +26,7 @@ from .llm_client import ToolCallChunk, stream_llm
 from .storage import AgentStorage
 from .workflow_validation import format_validation_footer, validate_canvas
 from .block_protection import ProtectionBlocked, parse_turn_rules, format_protection_footer
+from .round_metrics import RoundTrace
 from .turn_metrics import TurnMetrics, window_chars
 from .response_integrity import history_prose, prose, response_text
 from .action_verification import (
@@ -443,6 +444,7 @@ class LocalAgentEngine:
         thinking_entries: list[dict[str, Any]] = []
         tool_summaries: list[dict[str, Any]] = []
         metrics = TurnMetrics()
+        trace = RoundTrace(active.turn_id, TOOL_SCHEMAS)
         action_reports: list[dict[str, Any]] = []
         total_usage = {
             "input_tokens": 0,
@@ -532,9 +534,9 @@ class LocalAgentEngine:
                 round_thinking_blocks: list[dict[str, Any]] = []
                 round_tool_calls: list[ToolCallChunk] = []
                 finish_reason: str | None = None
-                round_output_tokens = "N/D"
 
                 metrics.begin_round()
+                trace.begin(system_prompt, llm_messages, final_only)
                 async for ev in stream_llm(
                     profile=profile,
                     system_prompt=system_prompt,
@@ -542,6 +544,7 @@ class LocalAgentEngine:
                     tools=[] if final_only else TOOL_SCHEMAS,
                     cancel_event=active.cancel_event,
                 ):
+                    trace.observe(ev)
                     if ev.kind == "thinking_delta":
                         round_thinking.append(ev.text)
                         await self.broadcast(
@@ -563,12 +566,12 @@ class LocalAgentEngine:
                     elif ev.kind == "usage" and ev.usage:
                         measured = getattr(ev, "measured_usage", None)
                         metrics.usage(ev.usage if measured is None else measured)
-                        round_output_tokens = str(metrics.calls[-1].get("output_tokens", "N/D"))
                         for k in total_usage:
                             total_usage[k] += int(ev.usage.get(k) or 0)
                     elif ev.kind == "done":
                         finish_reason = ev.finish_reason
 
+                trace.end_stream(finish_reason, metrics.calls[-1])
                 if round_thinking:
                     entry: dict[str, Any] = {"text": "".join(round_thinking)}
                     if round_tool_calls:
@@ -576,13 +579,6 @@ class LocalAgentEngine:
                     thinking_entries.append(entry)
 
                 assistant_round_text = "".join(round_text)
-                logger.info(
-                    "LocalAgent round=%d final_only=%s finish=%s output_tokens=%s "
-                    "max_tokens=%s text_chars=%d thinking_chars=%d calls=%d",
-                    _round + 1, final_only, finish_reason or "unknown", round_output_tokens,
-                    profile.get("max_tokens"), len(assistant_round_text),
-                    sum(len(p) for p in round_thinking), len(round_tool_calls),
-                )
                 # A truncated or malformed round is not a valid set of actions.
                 # In particular, do not execute a complete-looking destructive call
                 # if another call or its arguments were cut off in this round.
@@ -603,6 +599,7 @@ class LocalAgentEngine:
                         # Validate complete text before any prose reaches the UI.
                         # Tool and thinking events continue to stream independently.
                         answer = response_text(assistant_round_text, action_reports)
+                        trace.row["answer_chars"] = len(answer)
                         full_text_parts.append(answer)
                         await self.broadcast({
                             "type": "agent_message_delta",
@@ -677,7 +674,11 @@ class LocalAgentEngine:
                     before_action = capture(self.crdt, audited_workflow_id) if tc.name in GRAPH_TOOLS else None
                     try:
                         metrics.tools["started"] += 1
-                        result_obj, meta = await execute_tool(tc.name, tc.arguments, tool_ctx)
+                        trace.start_tool(tc.name)
+                        try:
+                            result_obj, meta = await execute_tool(tc.name, tc.arguments, tool_ctx)
+                        finally:
+                            trace.stop_tool()
                         if tc.name == "get_canvas":
                             canvas_inspected_or_edited = True
                         if isinstance(result_obj, dict) and not result_obj.get("error") and not result_obj.get("cancelled") and result_obj.get("ok") is not False and (
@@ -738,6 +739,9 @@ class LocalAgentEngine:
                             canvas_inspected_or_edited = True
                             canvas_changed_this_round = True
 
+                    serialized = json.dumps(result_obj, ensure_ascii=False)
+                    outcome = verification["status"] if tc.name in AUDITED_TOOLS else ("ok" if ok else "failed")
+                    trace.result(result_obj if isinstance(result_obj, dict) else {}, len(serialized), outcome)
                     dur_ms = max(1, int((time.monotonic() - started) * 1000))
                     status_str = "success" if ok else "error"
                     done_tc_data: dict[str, Any] = {
@@ -776,7 +780,7 @@ class LocalAgentEngine:
                         {
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "text": json.dumps(result_obj, ensure_ascii=False)[:64000],
+                            "text": serialized[:64000],
                             "is_error": not ok,
                         }
                     )
@@ -836,6 +840,10 @@ class LocalAgentEngine:
                 logger.info("%s", metrics.render(workflow_id, active.turn_id, final_status, action_reports))
             except Exception:
                 logger.debug("LocalAgent metrics unavailable")
+            try:
+                trace.emit(logger, metrics, final_status)
+            except Exception:
+                logger.warning("LocalAgent: no se pudo registrar la telemetria de rondas")
             final_text = "".join(full_text_parts)
             self.storage.update_message(
                 msg_id,

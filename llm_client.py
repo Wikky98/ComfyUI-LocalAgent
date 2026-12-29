@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
@@ -35,6 +36,7 @@ class StreamEvent:
     finish_reason: str | None = None
     # Separate sparse counts for terminal metrics; keep the public usage payload intact.
     measured_usage: dict[str, int] | None = None
+    first_delta: tuple[float, str] | None = None
 
 
 def _openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -249,6 +251,7 @@ async def _stream_openai(
     pending_calls: dict[int, dict[str, str]] = {}
     finish_reason: str | None = None
     stream_done = False
+    first_delta = None
     measured: dict[str, int] = {}
     usage: dict[str, int] = {
         "input_tokens": 0,
@@ -301,6 +304,11 @@ async def _stream_openai(
 
                 # DeepSeek-R1 / QwQ / OpenRouter reasoning_content support
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                if first_delta is None:
+                    kind = ("thinking" if reasoning else "text" if delta.get("content")
+                            else "tool" if delta.get("tool_calls") else None)
+                    if kind:
+                        first_delta = (time.monotonic(), kind)
                 if isinstance(reasoning, str) and reasoning:
                     yield StreamEvent(kind="thinking_delta", text=reasoning)
 
@@ -342,7 +350,7 @@ async def _stream_openai(
             ),
         )
 
-    yield StreamEvent(kind="usage", usage=usage, measured_usage=measured)
+    yield StreamEvent(kind="usage", usage=usage, measured_usage=measured, first_delta=first_delta)
     yield StreamEvent(kind="done", finish_reason=finish_reason)
 
 
@@ -394,6 +402,7 @@ async def _stream_anthropic(
     finish_reason: str | None = None
     stream_done = False
     invalid_arguments = False
+    first_delta = None
     measured: dict[str, int] = {}
     usage: dict[str, int] = {
         "input_tokens": 0,
@@ -443,6 +452,11 @@ async def _stream_anthropic(
                 elif ev_type == "content_block_start":
                     idx = int(ev.get("index", 0))
                     blk = ev.get("content_block") or {}
+                    if first_delta is None:
+                        kind = ("tool" if blk.get("type") == "tool_use" else "text" if blk.get("text")
+                                else "thinking" if blk.get("thinking") else None)
+                        if kind:
+                            first_delta = (time.monotonic(), kind)
                     active_blocks[idx] = {
                         "type": blk.get("type"),
                         "id": blk.get("id", ""),
@@ -456,6 +470,11 @@ async def _stream_anthropic(
                     idx = int(ev.get("index", 0))
                     delta = ev.get("delta") or {}
                     d_type = delta.get("type")
+                    if first_delta is None:
+                        kind = ("text" if delta.get("text") else "thinking" if delta.get("thinking")
+                                else "tool" if delta.get("partial_json") else None)
+                        if kind:
+                            first_delta = (time.monotonic(), kind)
                     if d_type == "thinking_delta" and delta.get("thinking"):
                         if idx in active_blocks:
                             active_blocks[idx]["thinking"] += delta["thinking"]
@@ -520,7 +539,7 @@ async def _stream_anthropic(
         measured["input_tokens"] += sum(measured.get(k, 0) for k in
                                         ("cache_creation_input_tokens", "cache_read_input_tokens"))
     usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
-    yield StreamEvent(kind="usage", usage=usage, measured_usage=measured)
+    yield StreamEvent(kind="usage", usage=usage, measured_usage=measured, first_delta=first_delta)
     yield StreamEvent(kind="done", finish_reason=finish_reason)
 
 
