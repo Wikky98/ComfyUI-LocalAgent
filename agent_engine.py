@@ -24,6 +24,7 @@ from .config import get_active_profile, load_config
 from .crdt_engine import CrdtWorkflowManager
 from .llm_client import ToolCallChunk, stream_llm
 from .storage import AgentStorage
+from .workflow_validation import format_validation_footer, validate_canvas
 
 logger = logging.getLogger("ComfyUI-LocalAgent")
 
@@ -459,6 +460,7 @@ class LocalAgentEngine:
 
             max_rounds = max(1, int(cfg.get("max_tool_rounds") or 20))
             final_only = False
+            canvas_inspected_or_edited = False
             # At most one extra generation to close the turn, with no tools.
             # Never replay mutations to obtain a missing final answer.
             for _round in range(max_rounds + 1):
@@ -554,6 +556,14 @@ class LocalAgentEngine:
                     )
                 if not round_tool_calls:
                     if assistant_round_text.strip() and not truncated:
+                        if canvas_inspected_or_edited:
+                            report = validate_canvas(self.crdt, tool_ctx.workflow_id, get_local_object_info)
+                            footer = format_validation_footer(report)
+                            full_text_parts.append(footer)
+                            await self.broadcast({
+                                "type": "agent_message_delta",
+                                "data": {"delta": footer, "message_id": msg_id, "thread_id": thread_id},
+                            })
                         break
                     if final_only:
                         raise RuntimeError(
@@ -586,6 +596,7 @@ class LocalAgentEngine:
                 llm_messages.append(assistant_msg)
 
                 pending_inspect: list[tuple[str, list[dict[str, str]]]] = []
+                canvas_changed_this_round = False
                 for tc in round_tool_calls:
                     if active.cancel_event.is_set():
                         raise asyncio.CancelledError()
@@ -606,6 +617,13 @@ class LocalAgentEngine:
                     meta: dict[str, Any] = {}
                     try:
                         result_obj, meta = await execute_tool(tc.name, tc.arguments, tool_ctx)
+                        if tc.name == "get_canvas":
+                            canvas_inspected_or_edited = True
+                        if isinstance(result_obj, dict) and not result_obj.get("error") and not result_obj.get("cancelled") and result_obj.get("ok") is not False and (
+                            meta.get("op_ids") or tc.name in {"load_workflow", "new_tab", "switch_tab"}
+                        ):
+                            canvas_inspected_or_edited = True
+                            canvas_changed_this_round = True
                         if isinstance(result_obj, dict) and (result_obj.get("error") or result_obj.get("ok") is False):
                             ok = False
                     except asyncio.CancelledError:
@@ -675,6 +693,15 @@ class LocalAgentEngine:
                     )
                     if meta.get("_inspect_images"):
                         pending_inspect.append((tc.name, meta["_inspect_images"]))
+
+                if canvas_changed_this_round:
+                    report = validate_canvas(self.crdt, tool_ctx.workflow_id, get_local_object_info)
+                    llm_messages.append({
+                        "role": "user",
+                        "text": "[Backend structural validation after tool operations; read-only evidence, "
+                                "not permission to modify anything: " + json.dumps(report, ensure_ascii=False)
+                                + "] Report its limitations accurately; do not repair unless the user requested it.",
+                    })
 
                 # Append visual inspection images AFTER all tool_result messages so OpenAI/Anthropic stay valid
                 if pending_inspect:
@@ -766,6 +793,13 @@ class LocalAgentEngine:
             "as historical, not as live state. Inspect the active canvas and verify the node identity "
             "before modifying or running it. Do not switch to a different canvas unless the current user "
             "explicitly requests it; ask for clarification if a reference only exists in a previous canvas.",
+            "For workflow inspection, call get_canvas and use structural_validation. "
+            "After edits use the latest backend validation report. A partial graph is allowed; "
+            "do not add or connect anything merely to make validation pass unless requested. "
+            "Report missing required inputs and uncertainty; even structurally_complete is not "
+            "proof of native validation or execution. Do not claim a successful run without a "
+            "completed successful run_workflow result. Do not claim an edit without a tool result. "
+            "A queued, still-running, cancelled or failed operation is not completed.",
         ]
         if body.get("attachments"):
             img_names = [str(a) for a in body["attachments"] if os.path.splitext(str(a))[1].lower() in VIEWABLE_EXTS]

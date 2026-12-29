@@ -21,6 +21,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from .workflow_validation import validate_canvas
+
 _OBJECT_INFO_CACHE: dict[str, Any] = {"data": None, "count": -1, "ts": 0.0}
 _OBJECT_INFO_TTL_SEC = 30.0
 
@@ -162,7 +164,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "get_canvas",
-        "description": "Inspect the current workflow canvas. Pass node_ids to inspect specific nodes and their connected links in full detail (avoids truncation on large graphs), or omit node_ids for a compact overview of the whole graph.",
+        "description": "Inspect the current workflow canvas with a read-only structural validation report for the whole canvas (not runtime execution). Pass node_ids to inspect specific nodes and their connected links in full detail (avoids truncation on large graphs), or omit node_ids for a compact overview of the whole graph.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -521,9 +523,12 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
 
     if name == "get_canvas":
         node_ids = args.get("node_ids")
+        validation = validate_canvas(ctx.crdt, ctx.workflow_id, get_local_object_info)
         if isinstance(node_ids, list) and node_ids:
-            return ctx.crdt.export_summary(ctx.workflow_id, node_ids=node_ids, compact=False), meta
-        return ctx.crdt.export_summary(ctx.workflow_id, compact=True), meta
+            summary = ctx.crdt.export_summary(ctx.workflow_id, node_ids=node_ids, compact=False)
+        else:
+            summary = ctx.crdt.export_summary(ctx.workflow_id, compact=True)
+        return {"structural_validation": validation, **summary}, meta
 
     if name == "add_node":
         res, frame, op_id = ctx.crdt.agent_add_node(
