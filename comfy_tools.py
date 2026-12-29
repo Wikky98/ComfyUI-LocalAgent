@@ -631,7 +631,8 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
                     {"id": "keep", "label": "Keep"},
                 ],
                 "context": {
-                    "action": "clear_canvas",
+                    # The native approval card accepts only delete_nodes as its wire action.
+                    "action": "delete_nodes",
                     "nodes": user_nodes[:50],
                     **({"hidden_node_count": len(user_nodes) - 50} if len(user_nodes) > 50 else {}),
                 },
@@ -787,7 +788,8 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
                     {"id": "keep", "label": "Keep"},
                 ],
                 "context": {
-                    "action": "load_workflow",
+                    # The operation still loads the workflow only after explicit approval.
+                    "action": "delete_nodes",
                     "nodes": user_nodes[:50],
                     **({"hidden_node_count": len(user_nodes) - 50} if len(user_nodes) > 50 else {}),
                 },

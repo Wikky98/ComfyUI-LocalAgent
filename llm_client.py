@@ -32,6 +32,7 @@ class StreamEvent:
     tool_call: ToolCallChunk | None = None
     usage: dict[str, int] | None = None
     thinking_block: dict[str, Any] | None = None
+    finish_reason: str | None = None
 
 
 def _openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -244,6 +245,8 @@ async def _stream_openai(
         payload["tools"] = _openai_tools(tools)
 
     pending_calls: dict[int, dict[str, str]] = {}
+    finish_reason: str | None = None
+    stream_done = False
     usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -265,6 +268,7 @@ async def _stream_openai(
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
+                    stream_done = True
                     break
                 try:
                     chunk = json.loads(data_str)
@@ -282,7 +286,11 @@ async def _stream_openai(
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
-                delta = choices[0].get("delta") or {}
+                choice = choices[0]
+                reason = choice.get("finish_reason")
+                if isinstance(reason, str) and reason:
+                    finish_reason = reason
+                delta = choice.get("delta") or {}
 
                 # DeepSeek-R1 / QwQ / OpenRouter reasoning_content support
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning")
@@ -304,15 +312,20 @@ async def _stream_openai(
                     if fn.get("arguments"):
                         slot["arguments"] += fn["arguments"]
 
+    if not stream_done and not finish_reason:
+        finish_reason = "incomplete_stream"
+
     for idx in sorted(pending_calls):
         slot = pending_calls[idx]
         raw_args = slot["arguments"].strip() or "{}"
         try:
             parsed = json.loads(raw_args)
-            if not isinstance(parsed, dict):
-                parsed = {"value": parsed}
         except json.JSONDecodeError:
-            parsed = {"_raw": raw_args}
+            finish_reason = finish_reason if finish_reason in ("length", "content_filter") else "invalid_tool_arguments"
+            continue
+        if not isinstance(parsed, dict) or not slot["name"]:
+            finish_reason = finish_reason if finish_reason in ("length", "content_filter") else "invalid_tool_arguments"
+            continue
         yield StreamEvent(
             kind="tool_call",
             tool_call=ToolCallChunk(
@@ -323,7 +336,7 @@ async def _stream_openai(
         )
 
     yield StreamEvent(kind="usage", usage=usage)
-    yield StreamEvent(kind="done")
+    yield StreamEvent(kind="done", finish_reason=finish_reason)
 
 
 async def _stream_anthropic(
@@ -371,6 +384,9 @@ async def _stream_anthropic(
             payload["temperature"] = float(profile["temperature"])
 
     active_blocks: dict[int, dict[str, Any]] = {}
+    finish_reason: str | None = None
+    stream_done = False
+    invalid_arguments = False
     usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -405,6 +421,9 @@ async def _stream_anthropic(
                     usage["cache_read_input_tokens"] = int(u.get("cache_read_input_tokens") or 0)
                     usage["cache_creation_input_tokens"] = int(u.get("cache_creation_input_tokens") or 0)
                 elif ev_type == "message_delta":
+                    reason = (ev.get("delta") or {}).get("stop_reason")
+                    if isinstance(reason, str) and reason:
+                        finish_reason = reason
                     u = ev.get("usage") or {}
                     if "output_tokens" in u:
                         usage["output_tokens"] = int(u["output_tokens"] or 0)
@@ -459,10 +478,12 @@ async def _stream_anthropic(
                         raw = blk["input_json"].strip() or "{}"
                         try:
                             parsed = json.loads(raw)
-                            if not isinstance(parsed, dict):
-                                parsed = {"value": parsed}
                         except json.JSONDecodeError:
-                            parsed = {"_raw": raw}
+                            invalid_arguments = True
+                            continue
+                        if not isinstance(parsed, dict) or not blk["name"]:
+                            invalid_arguments = True
+                            continue
                         yield StreamEvent(
                             kind="tool_call",
                             tool_call=ToolCallChunk(
@@ -471,13 +492,19 @@ async def _stream_anthropic(
                                 arguments=parsed,
                             ),
                         )
+                elif ev_type == "message_stop":
+                    stream_done = True
                 elif ev_type == "error":
                     err = ev.get("error") or {}
                     raise RuntimeError(f"Anthropic stream error: {err.get('message') or ev}")
 
+    if invalid_arguments and finish_reason not in ("max_tokens", "refusal"):
+        finish_reason = "invalid_tool_arguments"
+    elif not stream_done and not finish_reason:
+        finish_reason = "incomplete_stream"
     usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
     yield StreamEvent(kind="usage", usage=usage)
-    yield StreamEvent(kind="done")
+    yield StreamEvent(kind="done", finish_reason=finish_reason)
 
 
 async def fetch_models(profile: dict[str, Any]) -> list[str]:

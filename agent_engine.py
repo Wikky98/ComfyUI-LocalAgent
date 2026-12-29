@@ -168,7 +168,28 @@ class LocalAgentEngine:
             )
 
         user_text = str(body.get("content") or "").strip()
-        workflow_id = str(body.get("workflow_id") or body.get("current_tab") or f"wf_{thread_id[:8]}")
+        # A conversation can span canvases. An unbound canvas gets its own ID,
+        # not a deterministic ID derived from the shared chat.
+        body = dict(body)
+        explicit_workflow_id = body.get("workflow_id")
+        unbound = body.get("current_tab_unbound") is True
+        draft = body.get("draft")
+        draft_content = draft.get("content") if isinstance(draft, dict) else None
+        valid_draft = isinstance(draft_content, dict) and isinstance(draft_content.get("nodes"), list)
+        if unbound:
+            if explicit_workflow_id or not valid_draft:
+                return 400, {"error": "Unbound canvas requires its own fresh workflow snapshot"}
+            workflow_id = f"wf_{uuid.uuid4().hex}"
+        else:
+            workflow_id = str(explicit_workflow_id or body.get("current_tab") or f"wf_{thread_id[:8]}")
+        previous_thread = self.storage.get_thread(thread_id)
+        previous_workflow_id = previous_thread.get("workflow_id") if previous_thread else None
+        switching = bool(previous_workflow_id and previous_workflow_id != workflow_id)
+        if switching and not valid_draft:
+            return 400, {"error": "Canvas changed: a fresh snapshot is required before sending"}
+        if switching and any(t.task is not None and not t.task.done() for t in self._active_turns.values()):
+            return 409, {"error": "Finish other active agent turns before switching the canvas"}
+        body["_local_agent_active_workflow_id"] = workflow_id
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
         assistant_msg_id = str(uuid.uuid4())
         user_msg_id = str(body.get("client_message_id") or uuid.uuid4())
@@ -182,7 +203,7 @@ class LocalAgentEngine:
         if isinstance(draft, dict) and isinstance(draft.get("content"), dict):
             draft_nodes = draft["content"].get("nodes") or []
             was_seeded = state.seeded
-            if not was_seeded or (len(state.nodes) == 0 and len(draft_nodes) > 0):
+            if not was_seeded or switching or (len(state.nodes) == 0 and len(draft_nodes) > 0):
                 state, upd = self.crdt.mint_from_workflow(
                     workflow_id,
                     draft["content"],
@@ -220,7 +241,7 @@ class LocalAgentEngine:
         if not thread.get("title") and user_text:
             self.storage.update_thread_meta(thread_id, title=user_text[:80], preview=user_text[:160], workflow_id=workflow_id)
         else:
-            self.storage.update_thread_meta(thread_id, preview=user_text[:160])
+            self.storage.update_thread_meta(thread_id, preview=user_text[:160], workflow_id=workflow_id)
 
         attachments = body.get("attachments") or []
         user_content: dict[str, Any] = {"text": user_text}
@@ -436,8 +457,19 @@ class LocalAgentEngine:
                 active_prompt_ids=active.active_prompt_ids,
             )
 
-            max_rounds = int(cfg.get("max_tool_rounds") or 20)
-            for _round in range(max_rounds):
+            max_rounds = max(1, int(cfg.get("max_tool_rounds") or 20))
+            final_only = False
+            # At most one extra generation to close the turn, with no tools.
+            # Never replay mutations to obtain a missing final answer.
+            for _round in range(max_rounds + 1):
+                if _round == max_rounds and not final_only:
+                    final_only = True
+                    llm_messages.append({
+                        "role": "user",
+                        "text": "The tool-round limit has been reached. Give a concise final response "
+                                "in the user's language based only on confirmed results so far. "
+                                "Clearly identify unfinished work. Do not call tools or claim unperformed actions.",
+                    })
                 if active.cancel_event.is_set():
                     raise asyncio.CancelledError()
 
@@ -445,12 +477,14 @@ class LocalAgentEngine:
                 round_thinking: list[str] = []
                 round_thinking_blocks: list[dict[str, Any]] = []
                 round_tool_calls: list[ToolCallChunk] = []
+                finish_reason: str | None = None
+                round_output_tokens = 0
 
                 async for ev in stream_llm(
                     profile=profile,
                     system_prompt=system_prompt,
                     messages=llm_messages,
-                    tools=TOOL_SCHEMAS,
+                    tools=[] if final_only else TOOL_SCHEMAS,
                     cancel_event=active.cancel_event,
                 ):
                     if ev.kind == "thinking_delta":
@@ -483,8 +517,11 @@ class LocalAgentEngine:
                     elif ev.kind == "tool_call" and ev.tool_call:
                         round_tool_calls.append(ev.tool_call)
                     elif ev.kind == "usage" and ev.usage:
+                        round_output_tokens = int(ev.usage.get("output_tokens") or 0)
                         for k in total_usage:
                             total_usage[k] += int(ev.usage.get(k) or 0)
+                    elif ev.kind == "done":
+                        finish_reason = ev.finish_reason
 
                 if round_thinking:
                     entry: dict[str, Any] = {"text": "".join(round_thinking)}
@@ -493,8 +530,48 @@ class LocalAgentEngine:
                     thinking_entries.append(entry)
 
                 assistant_round_text = "".join(round_text)
+                logger.info(
+                    "LocalAgent round=%d final_only=%s finish=%s output_tokens=%d "
+                    "max_tokens=%s text_chars=%d thinking_chars=%d calls=%d",
+                    _round + 1, final_only, finish_reason or "unknown", round_output_tokens,
+                    profile.get("max_tokens"), len(assistant_round_text),
+                    sum(len(p) for p in round_thinking), len(round_tool_calls),
+                )
+                # A truncated or malformed round is not a valid set of actions.
+                # In particular, do not execute a complete-looking destructive call
+                # if another call or its arguments were cut off in this round.
+                blocked_reasons = {"content_filter", "refusal", "error", "incomplete_stream", "invalid_tool_arguments"}
+                truncated = finish_reason in {"length", "max_tokens"}
+                missing_calls = finish_reason in {"tool_calls", "tool_use"} and not round_tool_calls
+                if (finish_reason in blocked_reasons or missing_calls
+                        or (truncated and (round_tool_calls or assistant_round_text.strip()))
+                        or (final_only and round_tool_calls)):
+                    raise RuntimeError(
+                        "El modelo no completo la respuesta de forma valida "
+                        f"(motivo: {finish_reason or 'unknown'}). "
+                        "No se ejecutaron las herramientas de esta ronda. "
+                        "Las operaciones de rondas anteriores, si las hubo, se conservan."
+                    )
                 if not round_tool_calls:
-                    break
+                    if assistant_round_text.strip() and not truncated:
+                        break
+                    if final_only:
+                        raise RuntimeError(
+                            "El modelo termino sin respuesta final "
+                            f"(motivo: {finish_reason or 'unknown'}). "
+                            "Revisa el limite de generacion del modelo y el registro de ComfyUI. "
+                            "No se repitieron operaciones anteriores."
+                        )
+                    final_only = True
+                    llm_messages.append({
+                        "role": "user",
+                        "text": "The previous generation produced no visible final answer. "
+                                "Give a short direct final answer in the user's language based on "
+                                "the original request and confirmed tool results, if any. "
+                                "If the task was not completed, say exactly what is still pending. "
+                                "Do not use tools or claim unperformed actions.",
+                    })
+                    continue
 
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
@@ -683,7 +760,13 @@ class LocalAgentEngine:
             skill_blocks = [f"### Skill: {s['name']}\n{s['body']}" for s in active_skills]
             parts.append("\nActive Skill Packs:\n" + "\n\n".join(skill_blocks))
 
-        ctx_lines = [f"Active workflow_id: {workflow_id}"]
+        ctx_lines = [
+            f"Active workflow_id: {workflow_id}",
+            "A conversation may span several workflows. Treat previous canvas descriptions and node IDs "
+            "as historical, not as live state. Inspect the active canvas and verify the node identity "
+            "before modifying or running it. Do not switch to a different canvas unless the current user "
+            "explicitly requests it; ask for clarification if a reference only exists in a previous canvas.",
+        ]
         if body.get("attachments"):
             img_names = [str(a) for a in body["attachments"] if os.path.splitext(str(a))[1].lower() in VIEWABLE_EXTS]
             if img_names:
@@ -724,6 +807,10 @@ class LocalAgentEngine:
             role = row["role"]
             content_obj = row.get("content") or {}
             text = str(content_obj.get("text") or "")
+            current_workflow = latest_body.get("_local_agent_active_workflow_id")
+            historical_workflow = row.get("workflow_id")
+            if text and current_workflow and historical_workflow and historical_workflow != current_workflow:
+                text = f"[Previous canvas: {historical_workflow}]\n{text}"
             if role == "user" and (text or content_obj.get("attachments")):
                 entry: dict[str, Any] = {"role": "user", "text": text or "[Attached file(s)]"}
                 if content_obj.get("attachments"):

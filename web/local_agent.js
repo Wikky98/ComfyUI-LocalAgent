@@ -417,10 +417,10 @@ function injectStyles() {
 // 3. Inline Model Switcher inside Chat Composer
 // ---------------------------------------------------------------------------
 function getActiveModelDisplay(cfg) {
-  if (!cfg || !cfg.profiles) return "选择模型";
+  if (!cfg || !cfg.profiles) return "Elegir modelo";
   const p = cfg.profiles[cfg.active_profile] || Object.values(cfg.profiles)[0];
-  if (!p) return "选择模型";
-  return p.model || p.name || cfg.active_profile || "选择模型";
+  if (!p) return "Elegir modelo";
+  return p.model || p.name || cfg.active_profile || "Elegir modelo";
 }
 
 function refreshComposerModelLabel() {
@@ -456,7 +456,7 @@ async function toggleModelMenu(anchorBtn) {
     item.innerHTML = `
       <div style="min-width:0;flex:1">
         <div style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(p.name || id)}</div>
-        <div class="la-model-menu-sub">${escapeHtml(p.model || "未设置模型")} · ${escapeHtml(p.provider || "openai")}</div>
+        <div class="la-model-menu-sub">${escapeHtml(p.model || "Modelo no configurado")} · ${escapeHtml(p.provider || "openai")}</div>
       </div>
       <span>${id === cfg.active_profile ? "✓" : ""}</span>
     `;
@@ -466,7 +466,7 @@ async function toggleModelMenu(anchorBtn) {
       try {
         await saveAgentConfig(cfg);
       } catch (e) {
-        alert("切换模型失败: " + e.message);
+        alert("Error al cambiar de modelo: " + e.message);
       }
     });
     menu.appendChild(item);
@@ -479,7 +479,7 @@ async function toggleModelMenu(anchorBtn) {
   const manageBtn = document.createElement("button");
   manageBtn.type = "button";
   manageBtn.className = "la-model-menu-item";
-  manageBtn.textContent = "⚙ 管理 / 添加模型配置...";
+  manageBtn.textContent = "⚙ Administrar / agregar configuración de modelo...";
   manageBtn.addEventListener("click", () => {
     closeModelMenu();
     openConfigModal();
@@ -522,7 +522,7 @@ async function openConfigModal() {
 
   const cfg = await loadAgentConfig(true);
   if (!cfg) {
-    alert("无法加载 YoYo Agent 配置");
+    alert("No se pudo cargar la configuración de YoYo Agent");
     return;
   }
 
@@ -534,31 +534,31 @@ async function openConfigModal() {
   backdrop.innerHTML = `
     <div class="la-modal">
       <div class="la-header">
-        <h3>${AGENT_DISPLAY_NAME} 设置</h3>
-        <button class="la-close" title="关闭">&times;</button>
+        <h3>Configuración de ${AGENT_DISPLAY_NAME}</h3>
+        <button class="la-close" title="Cerrar">&times;</button>
       </div>
       <div class="la-tabs">
-        <button type="button" class="la-tab active" data-tab="models">模型配置</button>
-        <button type="button" class="la-tab" data-tab="skills">技能包 (Skills)</button>
-        <button type="button" class="la-tab" data-tab="memories">长期记忆</button>
+        <button type="button" class="la-tab active" data-tab="models">Modelos</button>
+        <button type="button" class="la-tab" data-tab="skills">Habilidades (Skills)</button>
+        <button type="button" class="la-tab" data-tab="memories">Memoria a largo plazo</button>
       </div>
 
       <div id="la-pane-models" class="la-tab-pane active">
       <div class="la-profile-bar">
         <select id="la-profile-select" class="la-select" style="flex:1"></select>
-        <button id="la-add-profile" class="la-btn">+ 新建配置</button>
-        <button id="la-del-profile" class="la-btn la-btn-danger">删除</button>
+        <button id="la-add-profile" class="la-btn">+ Nueva configuración</button>
+        <button id="la-del-profile" class="la-btn la-btn-danger">Eliminar</button>
       </div>
       <div class="la-grid-2">
         <div class="la-row">
-          <label>配置名称</label>
+          <label>Nombre de la configuración</label>
           <input id="la-name" class="la-input" />
         </div>
         <div class="la-row">
-          <label>接口协议 (Provider)</label>
+          <label>Protocolo de API (Provider)</label>
           <select id="la-provider" class="la-select">
-            <option value="openai">OpenAI 兼容 API (GPT / DeepSeek / Ollama / OpenRouter)</option>
-            <option value="anthropic">Anthropic 原生 API (Claude / MiniMax)</option>
+            <option value="openai">API compatible con OpenAI (GPT / DeepSeek / Ollama / OpenRouter)</option>
+            <option value="anthropic">API nativa de Anthropic (Claude / MiniMax)</option>
           </select>
         </div>
       </div>
@@ -572,14 +572,14 @@ async function openConfigModal() {
           <input id="la-api-key" type="password" class="la-input" placeholder="sk-..." />
         </div>
         <div class="la-row">
-          <label>模型名称 (Model)</label>
+          <label>Nombre del modelo (Model)</label>
           <div class="la-inline-group">
             <div class="la-combo-wrap">
-              <input id="la-model" class="la-input" autocomplete="off" placeholder="点击右侧获取或手动输入" />
-              <button id="la-model-dropdown-btn" type="button" class="la-combo-toggle" title="展开全部模型">▾</button>
+              <input id="la-model" class="la-input" autocomplete="off" placeholder="Obtén la lista a la derecha o escríbela" />
+              <button id="la-model-dropdown-btn" type="button" class="la-combo-toggle" title="Mostrar todos los modelos">▾</button>
               <div id="la-model-dropdown" class="la-combo-dropdown"></div>
             </div>
-            <button id="la-fetch-models" type="button" class="la-btn" title="从接口自动拉取可用模型列表">获取模型</button>
+            <button id="la-fetch-models" type="button" class="la-btn" title="Obtener automáticamente la lista de modelos disponibles desde la API">Obtener modelos</button>
           </div>
         </div>
       </div>
@@ -595,14 +595,14 @@ async function openConfigModal() {
       </div>
       <div id="la-anthropic-extra" class="la-grid-2" style="display:none">
         <div class="la-row">
-          <label>思考模式 (Thinking)</label>
+          <label>Modo de razonamiento (Thinking)</label>
           <label style="display:flex;align-items:center;gap:8px;height:34px;color:#e4e4e7;cursor:pointer;margin:0">
             <input id="la-thinking-enabled" type="checkbox" style="width:15px;height:15px;cursor:pointer" />
-            <span id="la-thinking-label">开启深度思考</span>
+            <span id="la-thinking-label">Activar razonamiento profundo</span>
           </label>
         </div>
         <div class="la-row">
-          <label>思考预算 (Budget Tokens)</label>
+          <label>Presupuesto de razonamiento (Budget Tokens)</label>
           <input id="la-thinking-budget" type="number" min="1024" step="512" class="la-input" />
         </div>
       </div>
@@ -612,17 +612,17 @@ async function openConfigModal() {
       </div>
       <div class="la-footer">
         <span id="la-status" class="la-status"></span>
-        <button id="la-test" class="la-btn">测试连接</button>
-        <button id="la-save" class="la-btn la-btn-primary">保存并启用</button>
+        <button id="la-test" class="la-btn">Probar conexión</button>
+        <button id="la-save" class="la-btn la-btn-primary">Guardar y activar</button>
       </div>
       </div>
 
       <div id="la-pane-skills" class="la-tab-pane">
         <div class="la-row" style="padding:10px;border:1px solid #27272a;border-radius:8px;background:#09090b;margin-bottom:12px">
-          <label>从 GitHub 地址一键安装 Skill（支持仓库、目录或 SKILL.md 链接）</label>
+          <label>Instalar habilidad desde GitHub con un clic (admite repositorio, carpeta o enlace a SKILL.md)</label>
           <div class="la-inline-group">
             <input id="la-skill-gh-url" class="la-input" placeholder="https://github.com/owner/repo/blob/main/skills/xxx/SKILL.md" />
-            <button id="la-skill-gh-import" type="button" class="la-btn la-btn-primary">导入</button>
+            <button id="la-skill-gh-import" type="button" class="la-btn la-btn-primary">Importar</button>
           </div>
           <div id="la-skill-gh-status" class="la-status" style="margin-top:6px"></div>
         </div>
@@ -630,24 +630,24 @@ async function openConfigModal() {
         <div style="border-top:1px solid #27272a;padding-top:12px">
           <div class="la-grid-2">
             <div class="la-row">
-              <label>技能名称（对话中打 / 即可弹出选择）</label>
-              <input id="la-skill-name" class="la-input" placeholder="例如: flux-expert" />
+              <label>Nombre de la habilidad (escribe / en el chat para elegirla)</label>
+              <input id="la-skill-name" class="la-input" placeholder="Ej.: flux-expert" />
             </div>
             <div class="la-row">
-              <label>简短描述</label>
-              <input id="la-skill-desc" class="la-input" placeholder="Flux 出图参数与提示词规范" />
+              <label>Descripción breve</label>
+              <input id="la-skill-desc" class="la-input" placeholder="Parámetros y normas de prompts para Flux" />
             </div>
           </div>
           <div class="la-row">
-            <label><input id="la-skill-always" type="checkbox" /> 始终自动注入（无需 @ 召唤）</label>
+            <label><input id="la-skill-always" type="checkbox" /> Inyectar siempre automáticamente (sin invocar con @)</label>
           </div>
           <div class="la-row">
-            <label>技能指令正文</label>
-            <textarea id="la-skill-body" class="la-textarea" placeholder="编写该技能的详细工作流搭建规范、参数要求或排查步骤..."></textarea>
+            <label>Cuerpo de instrucciones de la habilidad</label>
+            <textarea id="la-skill-body" class="la-textarea" placeholder="Escribe las normas detalladas de flujo, requisitos de parámetros o pasos de diagnóstico..."></textarea>
           </div>
           <div class="la-footer">
             <span id="la-skill-status" class="la-status"></span>
-            <button id="la-skill-save" type="button" class="la-btn la-btn-primary">保存技能包</button>
+            <button id="la-skill-save" type="button" class="la-btn la-btn-primary">Guardar habilidad</button>
           </div>
         </div>
       </div>
@@ -657,17 +657,17 @@ async function openConfigModal() {
         <div style="border-top:1px solid #27272a;padding-top:12px">
           <div class="la-grid-2">
             <div class="la-row">
-              <label>偏好键名 (Key)</label>
-              <input id="la-mem-key" class="la-input" placeholder="例如: default_model / style" />
+              <label>Clave de preferencia (Key)</label>
+              <input id="la-mem-key" class="la-input" placeholder="Ej.: default_model / style" />
             </div>
             <div class="la-row">
-              <label>偏好内容 (Value)</label>
-              <input id="la-mem-val" class="la-input" placeholder="例如: 优先使用 Flux.1 dev，1024x1024" />
+              <label>Contenido de la preferencia (Value)</label>
+              <input id="la-mem-val" class="la-input" placeholder="Ej.: Priorizar Flux.1 dev, 1024x1024" />
             </div>
           </div>
           <div class="la-footer">
             <span id="la-mem-status" class="la-status"></span>
-            <button id="la-mem-save" type="button" class="la-btn la-btn-primary">添加 / 更新记忆</button>
+            <button id="la-mem-save" type="button" class="la-btn la-btn-primary">Agregar / actualizar memoria</button>
           </div>
         </div>
       </div>
@@ -718,7 +718,7 @@ async function openConfigModal() {
     const budgetEl = $("#la-thinking-budget");
     budgetEl.disabled = !on;
     budgetEl.style.opacity = on ? "1" : "0.45";
-    $("#la-thinking-label").textContent = on ? "已开启（模型会先思考再回复）" : "已关闭（直接回复，更省 Token）";
+    $("#la-thinking-label").textContent = on ? "Activado (el modelo razona antes de responder)" : "Desactivado (responde directo, ahorra tokens)";
   }
 
   const modelInput = $("#la-model");
@@ -766,7 +766,7 @@ async function openConfigModal() {
     } else if (getAvailableModels().length > 0) {
       renderModelDropdown("");
     } else {
-      setStatus("请先点击「获取模型」拉取列表，或直接手动输入模型名");
+      setStatus("Haz clic en «Obtener modelos» primero o escribe el nombre del modelo manualmente");
     }
   });
 
@@ -831,7 +831,7 @@ async function openConfigModal() {
     syncCurrentFromForm();
     const btn = $("#la-fetch-models");
     btn.disabled = true;
-    setStatus("正在获取模型列表...");
+    setStatus("Obteniendo lista de modelos...");
     try {
       const res = await api.fetchApi("/local_agent/models", {
         method: "POST",
@@ -843,17 +843,17 @@ async function openConfigModal() {
       try {
         data = JSON.parse(raw);
       } catch {
-        const hint = res.status === 404 ? "（后端尚未加载新路由，请重启 ComfyUI）" : "";
-        setStatus(`获取失败 HTTP ${res.status}${hint}: ${raw.slice(0, 120)}`, "err");
+        const hint = res.status === 404 ? " (el backend aún no cargó la nueva ruta; reinicia ComfyUI)" : "";
+        setStatus(`Error al obtener HTTP ${res.status}${hint}: ${raw.slice(0, 120)}`, "err");
         return;
       }
       if (!res.ok || !data.ok) {
-        setStatus(`获取失败（该接口可能不支持 /models，可直接手填）: ${data.error || res.status}`, "err");
+        setStatus(`Error al obtener (es posible que esta API no admita /models; escríbelo manualmente): ${data.error || res.status}`, "err");
         return;
       }
       const models = data.models || [];
       if (models.length === 0) {
-        setStatus("接口返回了空的模型列表，请手动输入模型名", "err");
+        setStatus("La API devolvió una lista de modelos vacía; ingresa el nombre manualmente", "err");
         return;
       }
       cfg.profiles[currentId].available_models = models;
@@ -861,9 +861,9 @@ async function openConfigModal() {
         modelInput.value = models[0];
       }
       renderModelDropdown("");
-      setStatus(`已获取 ${models.length} 个模型（点击输入框或 ▾ 可随时查看全部）`, "ok");
+      setStatus(`Se obtuvieron ${models.length} modelos (haz clic en el campo o en ▾ para verlos todos)`, "ok");
     } catch (e) {
-      setStatus(`获取模型出错: ${e}`, "err");
+      setStatus(`Error al obtener modelos: ${e}`, "err");
     } finally {
       btn.disabled = false;
     }
@@ -873,7 +873,7 @@ async function openConfigModal() {
     syncCurrentFromForm();
     const id = "profile-" + Date.now().toString(36);
     cfg.profiles[id] = {
-      name: "自定义模型",
+      name: "Modelo personalizado",
       provider: "openai",
       base_url: "https://api.openai.com/v1",
       api_key: "",
@@ -890,7 +890,7 @@ async function openConfigModal() {
   $("#la-del-profile").addEventListener("click", () => {
     const keys = Object.keys(cfg.profiles);
     if (keys.length <= 1) {
-      setStatus("至少保留一个模型配置", "err");
+      setStatus("Conserva al menos una configuración de modelo", "err");
       return;
     }
     delete cfg.profiles[currentId];
@@ -902,7 +902,7 @@ async function openConfigModal() {
 
   $("#la-test").addEventListener("click", async () => {
     syncCurrentFromForm();
-    setStatus("正在测试连接...");
+    setStatus("Probando conexión...");
     try {
       const res = await api.fetchApi("/local_agent/test", {
         method: "POST",
@@ -914,28 +914,28 @@ async function openConfigModal() {
       try {
         data = JSON.parse(raw);
       } catch {
-        setStatus(`连接失败 HTTP ${res.status}: ${raw.slice(0, 120)}`, "err");
+        setStatus(`Error de conexión HTTP ${res.status}: ${raw.slice(0, 120)}`, "err");
         return;
       }
       if (data.ok) {
-        setStatus(`连接成功: ${data.reply || "OK"}`, "ok");
+        setStatus(`Conexión correcta: ${data.reply || "OK"}`, "ok");
       } else {
-        setStatus(`连接失败: ${data.error || "未知错误"}`, "err");
+        setStatus(`Error de conexión: ${data.error || "Error desconocido"}`, "err");
       }
     } catch (e) {
-      setStatus(`请求出错: ${e}`, "err");
+      setStatus(`Error en la solicitud: ${e}`, "err");
     }
   });
 
   $("#la-save").addEventListener("click", async () => {
     syncCurrentFromForm();
-    setStatus("正在保存...");
+    setStatus("Guardando...");
     try {
       await saveAgentConfig(cfg);
-      setStatus("已保存并启用！", "ok");
+      setStatus("¡Guardado y activado!", "ok");
       renderProfileSelect();
     } catch (e) {
-      setStatus(`保存出错: ${e.message}`, "err");
+      setStatus(`Error al guardar: ${e.message}`, "err");
     }
   });
 
@@ -947,13 +947,13 @@ async function openConfigModal() {
   // Tab switching + Skills & Memories managers
   async function loadSkillsTab() {
     const listEl = $("#la-skills-list");
-    listEl.innerHTML = `<div style="color:#71717a;font-size:12px">加载中...</div>`;
+    listEl.innerHTML = `<div style="color:#71717a;font-size:12px">Cargando...</div>`;
     try {
       const res = await api.fetchApi("/agent/skills");
       const data = await res.json();
       const skills = data.skills || [];
       if (!skills.length) {
-        listEl.innerHTML = `<div style="color:#71717a;font-size:12px">暂无技能包，可在下方新建。</div>`;
+        listEl.innerHTML = `<div style="color:#71717a;font-size:12px">Aún no hay habilidades; puedes crear una abajo.</div>`;
         return;
       }
       listEl.innerHTML = "";
@@ -962,12 +962,12 @@ async function openConfigModal() {
         card.className = "la-list-card";
         card.innerHTML = `
           <div style="flex:1;min-width:0">
-            <div style="font-weight:600">/${escapeHtml(s.name)}${s.always ? '<span class="la-badge">始终生效</span>' : ""}</div>
+            <div style="font-weight:600">/${escapeHtml(s.name)}${s.always ? '<span class="la-badge">Siempre activa</span>' : ""}</div>
             <div style="color:#a1a1aa;font-size:12px;margin-top:2px">${escapeHtml(s.description || "")}</div>
           </div>
           <div style="display:flex;gap:6px">
-            <button type="button" class="la-btn la-sk-edit">编辑</button>
-            <button type="button" class="la-btn la-btn-danger la-sk-del">删除</button>
+            <button type="button" class="la-btn la-sk-edit">Editar</button>
+            <button type="button" class="la-btn la-btn-danger la-sk-del">Eliminar</button>
           </div>
         `;
         card.querySelector(".la-sk-edit").addEventListener("click", () => {
@@ -983,7 +983,7 @@ async function openConfigModal() {
         listEl.appendChild(card);
       }
     } catch (e) {
-      listEl.innerHTML = `<div style="color:#f87171;font-size:12px">加载失败: ${escapeHtml(e)}</div>`;
+      listEl.innerHTML = `<div style="color:#f87171;font-size:12px">Error al cargar: ${escapeHtml(e)}</div>`;
     }
   }
 
@@ -992,12 +992,12 @@ async function openConfigModal() {
     const st = $("#la-skill-gh-status");
     const btn = $("#la-skill-gh-import");
     if (!url) {
-      st.textContent = "请先粘贴 GitHub 地址";
+      st.textContent = "Pega primero una URL de GitHub";
       st.className = "la-status err";
       return;
     }
     btn.disabled = true;
-    st.textContent = "正在从 GitHub 下载并解析 SKILL.md...";
+    st.textContent = "Descargando y analizando SKILL.md desde GitHub...";
     st.className = "la-status";
     try {
       const res = await api.fetchApi("/local_agent/skills/import_github", {
@@ -1010,12 +1010,12 @@ async function openConfigModal() {
       try { data = JSON.parse(raw); } catch { throw new Error(`HTTP ${res.status}: ${raw.slice(0, 120)}`); }
       if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
       const names = (data.imported || []).map((s) => "@" + s.name).join(", ");
-      st.textContent = `导入成功 (${data.count} 个): ${names}`;
+      st.textContent = `Importación correcta (${data.count}): ${names}`;
       st.className = "la-status ok";
       $("#la-skill-gh-url").value = "";
       loadSkillsTab();
     } catch (e) {
-      st.textContent = `导入失败: ${e.message}`;
+      st.textContent = `Error al importar: ${e.message}`;
       st.className = "la-status err";
     } finally {
       btn.disabled = false;
@@ -1037,24 +1037,24 @@ async function openConfigModal() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      st.textContent = "已保存技能包";
+      st.textContent = "Habilidad guardada";
       st.className = "la-status ok";
       loadSkillsTab();
     } catch (e) {
-      st.textContent = `保存失败: ${e.message}`;
+      st.textContent = `Error al guardar: ${e.message}`;
       st.className = "la-status err";
     }
   });
 
   async function loadMemoriesTab() {
     const listEl = $("#la-memories-list");
-    listEl.innerHTML = `<div style="color:#71717a;font-size:12px">加载中...</div>`;
+    listEl.innerHTML = `<div style="color:#71717a;font-size:12px">Cargando...</div>`;
     try {
       const res = await api.fetchApi("/local_agent/memories");
       const data = await res.json();
       const entries = Object.entries(data.memories || {});
       if (!entries.length) {
-        listEl.innerHTML = `<div style="color:#71717a;font-size:12px">暂无长期记忆。你可以在对话里说“记住...”或在下方手动添加。</div>`;
+        listEl.innerHTML = `<div style="color:#71717a;font-size:12px">No hay memoria a largo plazo. Puedes decir «recuerda...» en el chat o agregarla abajo.</div>`;
         return;
       }
       listEl.innerHTML = "";
@@ -1066,7 +1066,7 @@ async function openConfigModal() {
             <div style="font-weight:600">${escapeHtml(k)}</div>
             <div style="color:#a1a1aa;font-size:12px;margin-top:2px;word-break:break-word">${escapeHtml(v)}</div>
           </div>
-          <button type="button" class="la-btn la-btn-danger la-mem-del">删除</button>
+          <button type="button" class="la-btn la-btn-danger la-mem-del">Eliminar</button>
         `;
         card.querySelector(".la-mem-del").addEventListener("click", async () => {
           await api.fetchApi(`/local_agent/memories/${encodeURIComponent(k)}`, { method: "DELETE" });
@@ -1075,7 +1075,7 @@ async function openConfigModal() {
         listEl.appendChild(card);
       }
     } catch (e) {
-      listEl.innerHTML = `<div style="color:#f87171;font-size:12px">加载失败: ${escapeHtml(e)}</div>`;
+      listEl.innerHTML = `<div style="color:#f87171;font-size:12px">Error al cargar: ${escapeHtml(e)}</div>`;
     }
   }
 
@@ -1094,7 +1094,7 @@ async function openConfigModal() {
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       $("#la-mem-key").value = "";
       $("#la-mem-val").value = "";
-      st.textContent = "已保存记忆";
+      st.textContent = "Memoria guardada";
       st.className = "la-status ok";
       loadMemoriesTab();
     } catch (e) {
@@ -1173,7 +1173,7 @@ function integrateAgentPanelDom() {
     btn.type = "button";
     btn.className = "la-composer-model-btn notranslate";
     btn.setAttribute("translate", "no");
-    btn.title = "切换当前模型";
+    btn.title = "Cambiar modelo actual";
     btn.innerHTML = `<span class="la-composer-model-label">${escapeHtml(getActiveModelDisplay(cachedConfig))}</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
