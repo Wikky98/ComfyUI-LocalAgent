@@ -25,7 +25,7 @@ from .crdt_engine import CrdtWorkflowManager
 from .llm_client import ToolCallChunk, stream_llm
 from .storage import AgentStorage
 from .workflow_validation import format_validation_footer, validate_canvas
-from .block_protection import ProtectionBlocked, parse_protection_request, format_protection_footer
+from .block_protection import ProtectionBlocked, parse_turn_rules, format_protection_footer
 from .action_verification import (
     AUDITED_TOOLS, GRAPH_TOOLS, capture, format_action_footer, verify_graph_action, verify_run,
 )
@@ -174,7 +174,7 @@ class LocalAgentEngine:
 
         user_text = str(body.get("content") or "").strip()
         try:
-            protected_ids = parse_protection_request(
+            rules = parse_turn_rules(
                 user_text, _extract_selected_node_ids(body.get("canvas_selection") or body.get("selection"))
             )
         except ProtectionBlocked as exc:
@@ -187,7 +187,7 @@ class LocalAgentEngine:
         draft = body.get("draft")
         draft_content = draft.get("content") if isinstance(draft, dict) else None
         valid_draft = isinstance(draft_content, dict) and isinstance(draft_content.get("nodes"), list)
-        if protected_ids and valid_draft and not set(protected_ids) <= {
+        if rules and valid_draft and not set(rules.ids) <= {
             str(n["id"]) for n in draft_content["nodes"] if isinstance(n, dict) and "id" in n
         }:
             return 400, {"error": "Los IDs protegidos no pertenecen al snapshot del canvas activo."}
@@ -200,7 +200,7 @@ class LocalAgentEngine:
         # A protected turn cannot be bypassed by another thread or a new seed.
         if self.crdt.protection_status(workflow_id):
             return 409, {"error": "Hay un turno protegido en este canvas. Esperá a que termine."}
-        if protected_ids and any(t.task is not None and not t.task.done() for t in self._active_turns.values()):
+        if rules and any(t.task is not None and not t.task.done() for t in self._active_turns.values()):
             return 409, {"error": "Finalizá los otros turnos antes de activar la protección."}
         previous_thread = self.storage.get_thread(thread_id)
         previous_workflow_id = previous_thread.get("workflow_id") if previous_thread else None
@@ -257,19 +257,19 @@ class LocalAgentEngine:
         else:
             self.crdt.ensure_seeded(workflow_id)
 
-        if protected_ids:
+        if rules:
             try:
-                self.crdt.begin_protection(workflow_id, turn_id, protected_ids)
+                self.crdt.begin_protection(workflow_id, turn_id, rules)
             except (ProtectionBlocked, ValueError) as exc:
                 return 400, {"error": str(exc)}
         # Release even if storage or task creation fails before the coroutine starts.
         try:
             return self._schedule_turn(
                 thread_id, workflow_id, turn_id, assistant_msg_id, user_msg_id,
-                user_text, body, draft_sync_frames, bool(protected_ids),
+                user_text, body, draft_sync_frames, bool(rules),
             )
         except BaseException:
-            if protected_ids:
+            if rules:
                 self.crdt.end_protection(workflow_id, turn_id)
             raise
 
@@ -906,13 +906,12 @@ class LocalAgentEngine:
         protection = status_fn(workflow_id) if status_fn else None
         if protection:
             ctx_lines.append(
-                "Explicit current-turn backend block protection: " + json.dumps(protection, ensure_ascii=False)
-                + ". Never try to alter protected nodes or incident links, switch/reset the canvas, "
-                "or evade a refusal. A new free input on a node created in this turn may receive "
-                "a protected output. Group/subgraph edits are unavailable in protected turns. "
-                "The /proteger prefix is a control command, not a description of the task. "
-                "Report blocked actions accurately; do not retry them. Protection ends with this turn. "
-                "Execution is separate and may run existing nodes; only run if requested."
+                "Current turn backend constraints: " + json.dumps(protection, ensure_ascii=False)
+                + ". Stay on this canvas. read_only: inspect only. execution_blocked: never run. "
+                "Protect listed nodes and incident links. If editable, a protected output may feed "
+                "a free input on a new node created this turn. Preserve initial links when flagged. "
+                "Do permitted work. Never retry a refusal or invent audit reports. "
+                "Only run if requested and allowed. Restrictions expire after this turn."
             )
         if body.get("attachments"):
             img_names = [str(a) for a in body["attachments"] if os.path.splitext(str(a))[1].lower() in VIEWABLE_EXTS]

@@ -777,6 +777,9 @@ async def _execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tu
         )
         return {"switched_to": target_wf}, meta
 
+    if name in {"remember", "forget"}:
+        ctx.crdt.check_agent_operation(ctx.workflow_id, name)
+
     if name == "remember":
         ctx.storage.set_memory(str(args["key"]), str(args["value"]))
         return {"saved": True, "key": str(args["key"])}, meta

@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from pycrdt import Array, Doc, Map
 
-from .block_protection import ProtectionBlocked, TurnProtection
+from .block_protection import ProtectionBlocked, TurnProtection, TurnRules
 
 SCHEMA_VERSION = 5
 DOC_PROTOCOL_VERSION = 1
@@ -283,7 +283,7 @@ class CrdtWorkflowManager:
         self._lock = threading.RLock()
         self._protections: dict[str, TurnProtection] = {}
 
-    def begin_protection(self, workflow_id: str, owner: str, node_ids: tuple[str, ...]) -> dict:
+    def begin_protection(self, workflow_id: str, owner: str, node_ids: tuple[str, ...] | TurnRules) -> dict:
         with self._lock:
             if workflow_id in self._protections:
                 raise ProtectionBlocked("ya hay un turno protegido en este canvas.")

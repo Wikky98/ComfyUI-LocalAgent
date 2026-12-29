@@ -54,6 +54,70 @@ def parse_protection_request(text: str, selected_ids: list[str]) -> tuple[str, .
     return tuple(dict.fromkeys(ids))
 
 
+@dataclass(frozen=True)
+class TurnRules:
+    ids: tuple[str, ...] = ()
+    existing: bool = False
+    links: bool = False
+    no_run: bool = False
+    read_only: bool = False
+
+
+def parse_turn_rules(text: str, selected_ids: list[str]) -> TurnRules | None:
+    """Spanish imperative patterns in the current user message only."""
+    explicit = parse_protection_request(text, selected_ids)
+    ids = list(explicit or ())
+    # Ignore quoted examples and fenced code. Never rewrite the chat history.
+    plain = re.sub(r'```[\s\S]*?```|`[^`]*`|"[^"]*"|«[^»]*»|“[^”]*”', " ", text)
+    plain = re.sub(r"(?m)^\s*>.*$", " ", plain)
+    plain = plain.lower().translate(str.maketrans("áéíóúü", "aeiouu"))
+    plain = re.sub(r"\s+", " ", plain)
+    read_only = bool(re.search(
+        r"\b(?:(?:solo|solamente|unicamente|exclusivamente) (?:inspecciona|revisa|analiza|consulta|mostra|muestra)"
+        r"|(?:inspecciona|revisa|analiza) (?:exclusivamente|solamente|unicamente)|modo (?:de )?solo lectura|sin (?:hacer|realizar) cambios|no hagas cambios)\b", plain))
+    no_run = read_only or bool(re.search(
+        r"\b(?:no (?:lo |la |me )?(?:ejecutes|corras|encoles|ejecutar|correr|encolar)"
+        r"|sin (?:ejecutar(?:lo|la)?|correr(?:lo|la)?|encolar(?:lo|la)?))\b", plain))
+    existing = links = False
+    prefix = (
+        r"\b(?:no (?:me )?(?:toques|modifiques|cambies|borres|elimines|desconectes|alteres)"
+        r"|sin (?:tocar|modificar|cambiar|borrar|eliminar|desconectar|alterar)"
+        r"|mantene|manten|conserva|preserva|respeta|protege|respetando|conservando"
+        r"|deja(?: intact[oa]s?)?)\s+")
+    for match in re.finditer(prefix, plain):
+        tail = plain[match.end():]
+        verb = match.group().strip()
+        if re.search(r"\bno $", plain[:match.start()]):
+            continue
+        if verb == "deja" and not re.match(r"[^.,;!?]{1,70}\b(?:intact[oa]s?|como (?:esta|estan)|sin cambios)\b", tail):
+            continue
+        target = re.sub(r"^(?:(?:a |de )?(?:el|la|los|las|todos los|todas las) |al )", "", tail)
+        if re.match(r"(?:conexiones|enlaces|links)(?: (?:actuales|existentes|anteriores))?\b", target):
+            links = True
+        elif re.match(r"(?:nodos? seleccionados?|seleccion(?: actual)?|lo seleccionado)\b", target):
+            if not selected_ids:
+                raise ProtectionBlocked("seleccioná los nodos que querés conservar o indicá sus IDs.")
+            ids.extend(selected_ids)
+        elif re.match(r"(?:(?:nada de |todo )?lo (?:anterior|existente|que (?:ya )?hicimos|que (?:ya )?esta)"
+                      r"|nodos (?:existentes|actuales|anteriores)|todo lo que (?:ya )?hay"
+                      r"|todo (?:intacto|como esta|lo previo)|(?:workflow|grafo|canvas) (?:actual|existente))\b", target):
+            existing = True
+        elif re.match(r"nada de lo que hay", target):
+            existing = True
+        elif re.match(r"nada\b", target):
+            read_only = no_run = True
+        elif re.match(r"nodos?\b", target):
+            found = re.match(r"nodos? (?:con )?(?:ids?\s*[:#]?\s*)?#?(\d+(?:(?:,\s*| y )#?\d+)*)\b", target)
+            if not found or re.match(r"\s*(?:[-–]\s*\d|(?:a|al|hasta|o) \d|y (?:el )?nodo\b)", target[found.end():]):
+                raise ProtectionBlocked("indicá los IDs de los nodos, por ejemplo «no cambies los nodos 2 y 3».")
+            ids.extend(re.findall(r"\d+", found[1]))
+        elif re.match(r"(?:bloque|rama|grupo|esto|eso|imagen original|realesrgan|supir|este bloque|esa rama|ese bloque|esta rama)\b", target):
+            raise ProtectionBlocked("¿Qué nodos querés conservar? Seleccionalos y escribí «no toques los nodos seleccionados» o indicá sus IDs.")
+    if not (ids or existing or links or no_run):
+        return None
+    return TurnRules(tuple(dict.fromkeys(ids)), existing, links, no_run, read_only)
+
+
 def _id(value: Any) -> str:
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
@@ -84,22 +148,27 @@ class TurnProtection:
     expected_seq: int
     node_ids: frozenset[str]
     initial_ids: frozenset[str]
+    rules: TurnRules = field(default_factory=TurnRules)
+    initial_links: frozenset[str] = frozenset()
     invalidated: bool = False
     blocked_count: int = 0
     blocked_reasons: list[str] = field(default_factory=list)
 
     @classmethod
-    def begin(cls, owner: str, snapshot: dict, node_ids: tuple[str, ...]) -> TurnProtection:
-        ids = frozenset(node_ids)
+    def begin(cls, owner: str, snapshot: dict, node_ids: tuple[str, ...] | TurnRules) -> TurnProtection:
+        rules = TurnRules(node_ids) if isinstance(node_ids, tuple) else node_ids
+        ids = frozenset(rules.ids)
         all_ids = frozenset(snapshot["nodes"])
-        if not ids or not ids <= all_ids:
+        if rules.existing:
+            ids = ids | all_ids
+        if (not ids and not (rules.no_run or rules.links or rules.existing or rules.read_only)) or not ids <= all_ids:
             missing = ", ".join(sorted(ids - all_ids))
             raise ProtectionBlocked(f"IDs no encontrados en el canvas activo: {missing or '(ninguno seleccionado)'}.")
         for nid in ids:
             node = snapshot["nodes"][nid]
             if not isinstance(node, dict) or _id(node.get("id")) != nid:
                 raise ProtectionBlocked(f"identidad del nodo {nid} no verificable.")
-        return cls(owner, snapshot["workflow_id"], snapshot["lineage_seq"], snapshot["seq"], ids, all_ids)
+        return cls(owner, snapshot["workflow_id"], snapshot["lineage_seq"], snapshot["seq"], ids, all_ids, rules, frozenset(snapshot["links"]))
 
     def status(self) -> dict:
         return {
@@ -107,7 +176,11 @@ class TurnProtection:
             "workflow_id": self.workflow_id,
             "lineage_seq": self.lineage_seq,
             "node_ids": sorted(self.node_ids),
-            "allow_outgoing_to_new_nodes": True,
+            "allow_outgoing_to_new_nodes": not self.rules.read_only,
+            "preserve_existing_nodes": self.rules.existing,
+            "preserve_existing_links": self.rules.links,
+            "execution_blocked": self.rules.no_run or self.rules.read_only,
+            "read_only": self.rules.read_only,
             "blocked_count": self.blocked_count,
             "blocked_reasons": list(self.blocked_reasons),
             "scope": "current_turn_backend",
@@ -127,6 +200,16 @@ class TurnProtection:
             self.invalidated = True
             self.deny("el canvas cambió fuera de las operaciones autorizadas del agente. Iniciá otro turno y seleccioná nuevamente los nodos.")
 
+        if self.rules.read_only:
+            self.deny("solo lectura: el agente no puede editar, cambiar de mesa ni ejecutar.")
+        if operation in {"remember", "forget"}:
+            return
+        if operation == "run_workflow" and self.rules.no_run:
+            self.deny("el usuario pidió no ejecutar el workflow.")
+        if operation in {"new_tab", "switch_tab"}:
+            self.deny("el turno está limitado al canvas actual.")
+        if not (self.node_ids or self.rules.existing or self.rules.links):
+            return  # Execution-only restriction; normal edit and approval paths apply.
         protected = self.node_ids
         if operation in {"add_node", "insert_workflow", "run_workflow"}:
             return
@@ -149,11 +232,16 @@ class TurnProtection:
                     or type(link[4]) not in (int, float)
                     or int(link[4]) != link[4]):
                 self.deny("no se pueden verificar todos los enlaces del canvas.")
+        if self.rules.links and any(_id(link[0]) != lid for lid, link in links.items()):
+            self.deny("identidad de enlace no verificable.")
         def touches(link: list) -> bool:
-            return _id(link[1]) in protected or _id(link[3]) in protected
+            return (self.rules.links and _id(link[0]) in self.initial_links
+                    or _id(link[1]) in protected or _id(link[3]) in protected)
 
         if operation == "disconnect":
             link = links.get(_id(args["link_id"]))
+            if self.rules.links and _id(args["link_id"]) in self.initial_links:
+                self.deny(f"el enlace {args['link_id']} estaba protegido al inicio del turno.")
             if link is not None and touches(link):
                 self.deny(f"el enlace {args['link_id']} pertenece a un nodo protegido.")
             return
@@ -162,7 +250,7 @@ class TurnProtection:
             if protected & targets:
                 self.deny("la eliminación incluye nodos protegidos: " + ", ".join(sorted(protected & targets)) + ".")
             if any(touches(link) and targets & {_id(link[1]), _id(link[3])} for link in links.values()):
-                self.deny("la eliminación retiraría un enlace de un nodo protegido.")
+                self.deny("la eliminación retiraría un enlace protegido.")
             return
 
         source, target = _id(args["from_node_id"]), _id(args["to_node_id"])
@@ -182,7 +270,7 @@ class TurnProtection:
             index = len(inputs) if isinstance(inputs, list) else 0
         replaced = [link for link in links.values() if _id(link[3]) == target and int(link[4]) == index]
         if any(touches(link) for link in replaced):
-            self.deny("la conexión sustituiría un enlace perteneciente a un nodo protegido.")
+            self.deny("la conexión sustituiría un enlace protegido.")
         if source in protected:
             # Only an additive connection is permitted from a protected output.
             if replaced or (isinstance(inputs, list) and index < len(inputs)
@@ -200,11 +288,20 @@ def format_protection_footer(status: dict) -> str:
     ids = ", ".join(str(x).replace("`", "'") for x in status["node_ids"][:20])
     if len(status["node_ids"]) > 20:
         ids += ", …"
+    scopes = ["nodos " + ids] if ids else []
+    if status.get("preserve_existing_nodes"):
+        scopes.append("conservar nodos iniciales")
+    if status.get("preserve_existing_links"):
+        scopes.append("conservar enlaces iniciales")
+    if status.get("read_only"):
+        scopes.append("solo lectura")
+    elif status.get("execution_blocked"):
+        scopes.append("sin ejecución")
     note = ("La protección perdió su revisión válida por un cambio externo; no se puede garantizar conservación. "
             if status["status"] == "invalidated" else "")
     return (
         "\n\n**Protección temporal (backend):** "
-        f"nodos {ids}; {status['blocked_count']} operaciones bloqueadas. "
+        f"{', '.join(scopes)}; {status['blocked_count']} operaciones bloqueadas. "
         + note + "La protección termina con este turno; no bloquea ediciones manuales."
         + "".join("\n- " + reason.replace("`", "'") for reason in status.get("blocked_reasons", []))
     )
