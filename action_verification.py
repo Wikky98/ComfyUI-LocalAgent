@@ -386,6 +386,13 @@ def format_action_footer(reports: list[dict]) -> str:
                 changes.append(f"{label}: {n}" + (f" (ID: {ids}{', …' if n > 5 else ''})" if ids else ""))
         if d.get("node_fields_changed_count"):
             changes.append(f"nodos con campos modificados: {d['node_fields_changed_count']}")
+        if r.get("tool") == "set_widget" and r.get("status") == "verified":
+            for field in d.get("node_fields", [])[:1]:
+                nid = str(field.get("id", "")).replace("`", "'")[:48]
+                names = ", ".join(str(w).replace("`", "'").replace("\n", " ")[:48]
+                                  for w in field.get("widgets", [])[:3])
+                if names:
+                    changes.append(f"nodo `{nid}`, parámetro `{names}`")
         if d.get("groups_changed"):
             changes.append("grupos modificados")
         if d.get("changed_definitions_count"):

@@ -26,6 +26,7 @@ from .llm_client import ToolCallChunk, stream_llm
 from .storage import AgentStorage
 from .workflow_validation import format_validation_footer, validate_canvas
 from .block_protection import ProtectionBlocked, parse_turn_rules, format_protection_footer
+from .response_integrity import history_prose, prose, response_text
 from .action_verification import (
     AUDITED_TOOLS, GRAPH_TOOLS, capture, format_action_footer, verify_graph_action, verify_run,
 )
@@ -554,17 +555,6 @@ class LocalAgentEngine:
                         round_thinking_blocks.append(ev.thinking_block)
                     elif ev.kind == "text_delta":
                         round_text.append(ev.text)
-                        full_text_parts.append(ev.text)
-                        await self.broadcast(
-                            {
-                                "type": "agent_message_delta",
-                                "data": {
-                                    "delta": ev.text,
-                                    "message_id": msg_id,
-                                    "thread_id": thread_id,
-                                },
-                            }
-                        )
                     elif ev.kind == "tool_call" and ev.tool_call:
                         round_tool_calls.append(ev.tool_call)
                     elif ev.kind == "usage" and ev.usage:
@@ -605,6 +595,14 @@ class LocalAgentEngine:
                     )
                 if not round_tool_calls:
                     if assistant_round_text.strip() and not truncated:
+                        # Validate complete text before any prose reaches the UI.
+                        # Tool and thinking events continue to stream independently.
+                        answer = response_text(assistant_round_text, action_reports)
+                        full_text_parts.append(answer)
+                        await self.broadcast({
+                            "type": "agent_message_delta",
+                            "data": {"delta": answer, "message_id": msg_id, "thread_id": thread_id},
+                        })
                         if canvas_inspected_or_edited:
                             report = validate_canvas(self.crdt, tool_ctx.workflow_id, get_local_object_info)
                             footer = format_validation_footer(report)
@@ -640,7 +638,7 @@ class LocalAgentEngine:
 
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
-                    "text": assistant_round_text,
+                    "text": prose(assistant_round_text),
                     "tool_calls": [
                         {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
                         for tc in round_tool_calls
@@ -881,6 +879,9 @@ class LocalAgentEngine:
 
         ctx_lines = [
             f"Active workflow_id: {workflow_id}",
+            "Answer concisely. Never reproduce backend audit sections. Use only this turn's "
+            "tool results for actions. If an operation was not performed, say so. "
+            "Never invent tool calls, verification statuses or current canvas values.",
             "A conversation may span several workflows. Treat previous canvas descriptions and node IDs "
             "as historical, not as live state. Inspect the active canvas and verify the node identity "
             "before modifying or running it. Do not switch to a different canvas unless the current user "
@@ -953,6 +954,8 @@ class LocalAgentEngine:
             role = row["role"]
             content_obj = row.get("content") or {}
             text = str(content_obj.get("text") or "")
+            if role == "assistant":
+                text = history_prose(text)
             current_workflow = latest_body.get("_local_agent_active_workflow_id")
             historical_workflow = row.get("workflow_id")
             if text and current_workflow and historical_workflow and historical_workflow != current_workflow:
