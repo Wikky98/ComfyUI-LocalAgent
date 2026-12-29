@@ -22,6 +22,7 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 from .workflow_validation import validate_canvas
+from .block_protection import ProtectionBlocked
 
 _OBJECT_INFO_CACHE: dict[str, Any] = {"data": None, "count": -1, "ts": 0.0}
 _OBJECT_INFO_TTL_SEC = 30.0
@@ -466,6 +467,13 @@ class ToolContext:
 
 
 async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        return await _execute_tool(name, args, ctx)
+    except ProtectionBlocked as exc:
+        return {"error": str(exc), "protection_blocked": True}, {}
+
+
+async def _execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute a tool and return (result_payload, correlation_meta).
 
     correlation_meta may include: workflow_id, op_ids, doc_seq, doc_lineage_seq,
@@ -528,7 +536,10 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
             summary = ctx.crdt.export_summary(ctx.workflow_id, node_ids=node_ids, compact=False)
         else:
             summary = ctx.crdt.export_summary(ctx.workflow_id, compact=True)
-        return {"structural_validation": validation, **summary}, meta
+        # Read-only status; compatibility with existing offline inspector doubles.
+        status_fn = getattr(ctx.crdt, "protection_status", None)
+        protection = status_fn(ctx.workflow_id) if status_fn else None
+        return {"structural_validation": validation, "block_protection": protection, **summary}, meta
 
     if name == "add_node":
         res, frame, op_id = ctx.crdt.agent_add_node(
@@ -587,6 +598,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
         if raw_ids is None and args.get("node_id") is not None:
             raw_ids = [args["node_id"]]
         node_ids = list(raw_ids or [])
+        ctx.crdt.check_agent_operation(ctx.workflow_id, "delete_node", {"node_ids": [str(nid) for nid in node_ids]})
         run_mode = ctx.storage.get_run_mode()["mode"]
         user_nodes = ctx.crdt.get_user_created_nodes(ctx.workflow_id, node_ids)
         if run_mode == "ask_approval" and user_nodes:
@@ -619,6 +631,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
         return res, meta
 
     if name == "clear_canvas":
+        ctx.crdt.check_agent_operation(ctx.workflow_id, "clear_canvas")
         run_mode = ctx.storage.get_run_mode()["mode"]
         state = ctx.crdt.get_or_create(ctx.workflow_id)
         user_nodes = ctx.crdt.get_user_created_nodes(ctx.workflow_id, list(state.user_node_ids))
@@ -652,6 +665,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
         return res, meta
 
     if name == "run_workflow":
+        ctx.crdt.check_agent_operation(ctx.workflow_id, "run_workflow")
         run_mode = ctx.storage.get_run_mode()["mode"]
         state = ctx.crdt.get_or_create(ctx.workflow_id)
         if run_mode == "ask_approval":
@@ -679,7 +693,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
             if "run" not in selected and "approve" not in selected:
                 return {"cancelled": True, "reason": "User declined to run the workflow"}, meta
 
-        prompt_graph = ctx.crdt.build_api_prompt(ctx.workflow_id)
+        prompt_graph = ctx.crdt.agent_build_api_prompt(ctx.workflow_id)
         if not prompt_graph:
             return {"error": "Canvas has no executable ComfyUI nodes"}, meta
 
@@ -727,6 +741,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
         return {"answer": answer}, meta
 
     if name == "new_tab":
+        ctx.crdt.check_agent_operation(ctx.workflow_id, "new_tab")
         new_wf_id = f"local_{uuid.uuid4().hex[:10]}"
         tab_name = str(args.get("name") or "Untitled")
         ctx.crdt.ensure_seeded(new_wf_id)
@@ -746,6 +761,8 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
 
     if name == "switch_tab":
         target_wf = str(args["workflow_id"])
+        ctx.crdt.check_agent_operation(ctx.workflow_id, "switch_tab")
+        ctx.crdt.check_agent_operation(target_wf, "switch_tab")
         ctx.workflow_id = target_wf
         await ctx.broadcast(
             {
@@ -772,6 +789,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
         return {"workflows": list_local_workflows()}, meta
 
     if name == "load_workflow":
+        ctx.crdt.check_agent_operation(ctx.workflow_id, "load_workflow")
         wf_id = str(args["workflow_id"])
         wf_data = read_local_workflow(wf_id)
         if wf_data is None:
@@ -803,7 +821,7 @@ async def execute_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> tup
             if "delete" not in (answer.get("selected") or []):
                 return {"cancelled": True, "reason": "User chose to keep the current canvas"}, meta
 
-        state, upd = ctx.crdt.mint_from_workflow(ctx.workflow_id, wf_data, bump_lineage=True, mark_user_nodes=False)
+        state, upd = ctx.crdt.agent_load_workflow(ctx.workflow_id, wf_data)
         import base64
 
         await ctx.broadcast(

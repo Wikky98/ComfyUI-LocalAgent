@@ -25,6 +25,7 @@ from .crdt_engine import CrdtWorkflowManager
 from .llm_client import ToolCallChunk, stream_llm
 from .storage import AgentStorage
 from .workflow_validation import format_validation_footer, validate_canvas
+from .block_protection import ProtectionBlocked, parse_protection_request, format_protection_footer
 from .action_verification import (
     AUDITED_TOOLS, GRAPH_TOOLS, capture, format_action_footer, verify_graph_action, verify_run,
 )
@@ -172,6 +173,12 @@ class LocalAgentEngine:
             )
 
         user_text = str(body.get("content") or "").strip()
+        try:
+            protected_ids = parse_protection_request(
+                user_text, _extract_selected_node_ids(body.get("canvas_selection") or body.get("selection"))
+            )
+        except ProtectionBlocked as exc:
+            return 400, {"error": str(exc)}
         # A conversation can span canvases. An unbound canvas gets its own ID,
         # not a deterministic ID derived from the shared chat.
         body = dict(body)
@@ -180,12 +187,21 @@ class LocalAgentEngine:
         draft = body.get("draft")
         draft_content = draft.get("content") if isinstance(draft, dict) else None
         valid_draft = isinstance(draft_content, dict) and isinstance(draft_content.get("nodes"), list)
+        if protected_ids and valid_draft and not set(protected_ids) <= {
+            str(n["id"]) for n in draft_content["nodes"] if isinstance(n, dict) and "id" in n
+        }:
+            return 400, {"error": "Los IDs protegidos no pertenecen al snapshot del canvas activo."}
         if unbound:
             if explicit_workflow_id or not valid_draft:
                 return 400, {"error": "Unbound canvas requires its own fresh workflow snapshot"}
             workflow_id = f"wf_{uuid.uuid4().hex}"
         else:
             workflow_id = str(explicit_workflow_id or body.get("current_tab") or f"wf_{thread_id[:8]}")
+        # A protected turn cannot be bypassed by another thread or a new seed.
+        if self.crdt.protection_status(workflow_id):
+            return 409, {"error": "Hay un turno protegido en este canvas. Esperá a que termine."}
+        if protected_ids and any(t.task is not None and not t.task.done() for t in self._active_turns.values()):
+            return 409, {"error": "Finalizá los otros turnos antes de activar la protección."}
         previous_thread = self.storage.get_thread(thread_id)
         previous_workflow_id = previous_thread.get("workflow_id") if previous_thread else None
         switching = bool(previous_workflow_id and previous_workflow_id != workflow_id)
@@ -241,6 +257,27 @@ class LocalAgentEngine:
         else:
             self.crdt.ensure_seeded(workflow_id)
 
+        if protected_ids:
+            try:
+                self.crdt.begin_protection(workflow_id, turn_id, protected_ids)
+            except (ProtectionBlocked, ValueError) as exc:
+                return 400, {"error": str(exc)}
+        # Release even if storage or task creation fails before the coroutine starts.
+        try:
+            return self._schedule_turn(
+                thread_id, workflow_id, turn_id, assistant_msg_id, user_msg_id,
+                user_text, body, draft_sync_frames, bool(protected_ids),
+            )
+        except BaseException:
+            if protected_ids:
+                self.crdt.end_protection(workflow_id, turn_id)
+            raise
+
+    def _schedule_turn(
+        self, thread_id: str, workflow_id: str, turn_id: str, assistant_msg_id: str,
+        user_msg_id: str, user_text: str, body: dict[str, Any],
+        draft_sync_frames: list[dict[str, Any]], protected: bool,
+    ) -> tuple[int, dict[str, Any]]:
         thread = self.storage.ensure_thread(thread_id, workflow_id=workflow_id)
         if not thread.get("title") and user_text:
             self.storage.update_thread_meta(thread_id, title=user_text[:80], preview=user_text[:160], workflow_id=workflow_id)
@@ -282,6 +319,9 @@ class LocalAgentEngine:
         active.task = asyncio.create_task(
             self._run_turn(active, workflow_id, body, draft_sync_frames=draft_sync_frames)
         )
+        if protected:
+            # Also covers cancel() before the coroutine's first instruction.
+            active.task.add_done_callback(lambda _task: self.crdt.end_protection(workflow_id, turn_id))
         return (
             202,
             {
@@ -409,6 +449,11 @@ class LocalAgentEngine:
             "cache_creation_input_tokens": 0,
         }
         final_status = "complete"
+
+        def protection_footer() -> str:
+            status_fn = getattr(self.crdt, "protection_status", None)
+            status = status_fn(workflow_id) if status_fn else None
+            return format_protection_footer(status) if status else ""
 
         try:
             for frame in draft_sync_frames or []:
@@ -568,7 +613,7 @@ class LocalAgentEngine:
                                 "type": "agent_message_delta",
                                 "data": {"delta": footer, "message_id": msg_id, "thread_id": thread_id},
                             })
-                        action_footer = format_action_footer(action_reports)
+                        action_footer = format_action_footer(action_reports) + protection_footer()
                         full_text_parts.append(action_footer)
                         await self.broadcast({
                             "type": "agent_message_delta",
@@ -677,6 +722,9 @@ class LocalAgentEngine:
                             )
                         else:
                             verification = verify_run(actual_result, audited_workflow_id)
+                        if actual_result.get("protection_blocked"):
+                            verification["protection_blocked"] = True
+                            verification["protection_reason"] = actual_result.get("error")
                         action_reports.append(verification)
                         # Evidence first so it survives large tool-result truncation.
                         result_obj = {"action_verification": verification, **actual_result}
@@ -755,6 +803,7 @@ class LocalAgentEngine:
             notice = "\n\n*[已停止生成]*"
             if action_reports:
                 notice += format_action_footer(action_reports)
+            notice += protection_footer()
             full_text_parts.append(notice)
             await self.broadcast(
                 {
@@ -768,6 +817,7 @@ class LocalAgentEngine:
             err_text = f"\n\n**错误**: {e}"
             if action_reports:
                 err_text += format_action_footer(action_reports)
+            err_text += protection_footer()
             full_text_parts.append(err_text)
             await self.broadcast(
                 {
@@ -788,6 +838,9 @@ class LocalAgentEngine:
                 pending_ask=None,
             )
             self.storage.update_thread_meta(thread_id, preview=final_text[:160])
+            # The task done callback covers failures in this finalization path.
+            if getattr(self.crdt, "end_protection", None):
+                self.crdt.end_protection(workflow_id, active.turn_id)
             if self._active_turns.get(thread_id) is active:
                 self._active_turns.pop(thread_id, None)
             try:
@@ -849,6 +902,18 @@ class LocalAgentEngine:
             "Only execution_succeeded confirms ComfyUI reported completed execution; queued "
             "and still_running do not. Verification concerns backend state, not frontend acknowledgement.",
         ]
+        status_fn = getattr(self.crdt, "protection_status", None)
+        protection = status_fn(workflow_id) if status_fn else None
+        if protection:
+            ctx_lines.append(
+                "Explicit current-turn backend block protection: " + json.dumps(protection, ensure_ascii=False)
+                + ". Never try to alter protected nodes or incident links, switch/reset the canvas, "
+                "or evade a refusal. A new free input on a node created in this turn may receive "
+                "a protected output. Group/subgraph edits are unavailable in protected turns. "
+                "The /proteger prefix is a control command, not a description of the task. "
+                "Report blocked actions accurately; do not retry them. Protection ends with this turn. "
+                "Execution is separate and may run existing nodes; only run if requested."
+            )
         if body.get("attachments"):
             img_names = [str(a) for a in body["attachments"] if os.path.splitext(str(a))[1].lower() in VIEWABLE_EXTS]
             if img_names:

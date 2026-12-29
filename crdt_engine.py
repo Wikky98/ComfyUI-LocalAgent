@@ -17,6 +17,8 @@ from typing import Any, Callable
 
 from pycrdt import Array, Doc, Map
 
+from .block_protection import ProtectionBlocked, TurnProtection
+
 SCHEMA_VERSION = 5
 DOC_PROTOCOL_VERSION = 1
 OPAQUE_WIDGETS_KEY = "__widgets_opaque"
@@ -279,6 +281,48 @@ class CrdtWorkflowManager:
         self._get_object_info = object_info_provider
         self._docs: dict[str, DocState] = {}
         self._lock = threading.RLock()
+        self._protections: dict[str, TurnProtection] = {}
+
+    def begin_protection(self, workflow_id: str, owner: str, node_ids: tuple[str, ...]) -> dict:
+        with self._lock:
+            if workflow_id in self._protections:
+                raise ProtectionBlocked("ya hay un turno protegido en este canvas.")
+            guard = TurnProtection.begin(owner, self.capture_action_snapshot(workflow_id), node_ids)
+            self._protections[workflow_id] = guard
+            return guard.status()
+
+    def protection_status(self, workflow_id: str) -> dict | None:
+        with self._lock:
+            guard = self._protections.get(workflow_id)
+            return guard.status() if guard else None
+
+    def end_protection(self, workflow_id: str, owner: str) -> None:
+        with self._lock:
+            guard = self._protections.get(workflow_id)
+            if guard and guard.owner == owner:
+                del self._protections[workflow_id]
+
+    def check_agent_operation(self, workflow_id: str, operation: str, args: dict | None = None) -> None:
+        """Read-only preflight; mutations repeat this check under the same lock."""
+        with self._lock:
+            guard = self._protections.get(workflow_id)
+            if guard:
+                try:
+                    snapshot = self.capture_action_snapshot(workflow_id)
+                except Exception:
+                    guard.invalidated = True
+                    guard.deny("no se pudo verificar el canvas protegido.")
+                guard.check(snapshot, operation, args or {})
+
+    def agent_load_workflow(self, workflow_id: str, workflow: dict[str, Any]) -> tuple[DocState, bytes]:
+        with self._lock:
+            self.check_agent_operation(workflow_id, "load_workflow")
+            return self.mint_from_workflow(workflow_id, workflow, bump_lineage=True, mark_user_nodes=False)
+
+    def agent_build_api_prompt(self, workflow_id: str) -> dict[str, Any]:
+        with self._lock:
+            self.check_agent_operation(workflow_id, "run_workflow")
+            return self.build_api_prompt(workflow_id)
 
     def get_or_create(self, workflow_id: str) -> DocState:
         with self._lock:
@@ -298,6 +342,10 @@ class CrdtWorkflowManager:
     ) -> tuple[DocState, bytes]:
         with self._lock:
             state = self.get_or_create(workflow_id)
+            # Manual reseeds are not blocked, but invalidate the old node identities.
+            guard = self._protections.get(workflow_id)
+            if guard:
+                guard.invalidated = True
             if state.seeded and bump_lineage:
                 state.reset_doc(bump_lineage=True)
             else:
@@ -534,6 +582,10 @@ class CrdtWorkflowManager:
                 if op_id in state.applied:
                     skipped.append(op_id)
                     continue
+                guard = self._protections.get(workflow_id)
+                if guard:
+                    # Even a partially applied client operation can change identity.
+                    guard.invalidated = True
                 try:
                     self._apply_single_op_unlocked(state, op, op_id, mark_user=True)
                     applied.append(op_id)
@@ -747,18 +799,30 @@ class CrdtWorkflowManager:
         workflow_id: str,
         fn: Callable[[DocState, dict[str, Any]], Any],
         *,
+        operation: str,
+        parameters: dict | None = None,
         need_object_info: bool = True,
         actor: str = "agent:local:turn",
     ) -> tuple[Any, dict[str, Any], str]:
         with self._lock:
+            self.check_agent_operation(workflow_id, operation, parameters)
+            guard = self._protections.get(workflow_id)
             state, _ = self.ensure_seeded(workflow_id)
             before_sv = state.doc.get_state()
             op_id = f"op_{uuid.uuid4().hex[:12]}"
             object_info = self._get_object_info() if need_object_info else {}
-            with state.doc.transaction():
-                result = fn(state, object_info)
-                state.applied[op_id] = "1"
+            try:
+                with state.doc.transaction():
+                    result = fn(state, object_info)
+                    state.applied[op_id] = "1"
+            except Exception:
+                # pycrdt transactions are not a rollback boundary.
+                if guard:
+                    guard.invalidated = True
+                raise
             state.seq += 1
+            if guard:
+                guard.expected_seq = state.seq
             upd = state.doc.get_update(before_sv)
             frame = {
                 "type": "doc_update",
@@ -825,7 +889,7 @@ class CrdtWorkflowManager:
                 "widgets": defaults,
             }
 
-        return self._wrap_agent_mutation(workflow_id, _do)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="add_node")
 
     def agent_connect(
         self,
@@ -872,7 +936,7 @@ class CrdtWorkflowManager:
             self._add_link_unlocked(state, link)
             return {"link_id": next_lid, "link": link}
 
-        return self._wrap_agent_mutation(workflow_id, _do)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="connect", parameters={"from_node_id": str(from_node_id), "from_slot": from_slot, "to_node_id": str(to_node_id), "to_slot": to_slot})
 
     @staticmethod
     def _resolve_slot_index(slots: Any, ref: int | str) -> int | None:
@@ -921,7 +985,7 @@ class CrdtWorkflowManager:
             self._remove_link_unlocked(state, lid_str)
             return {"removed_link_id": lid_str}
 
-        return self._wrap_agent_mutation(workflow_id, _do, need_object_info=False)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="disconnect", parameters={"link_id": str(link_id)}, need_object_info=False)
 
     def agent_set_widget(
         self,
@@ -942,7 +1006,7 @@ class CrdtWorkflowManager:
             wmap[widget_name] = copy.deepcopy(value)
             return {"node_id": nid, "widget": widget_name, "value": value}
 
-        return self._wrap_agent_mutation(workflow_id, _do, need_object_info=False)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="set_widget", parameters={"node_id": str(node_id)}, need_object_info=False)
 
     def agent_set_node_field(
         self,
@@ -970,7 +1034,7 @@ class CrdtWorkflowManager:
                 nmap[field_name] = copy.deepcopy(value)
             return {"node_id": nid, "field": field_name, "value": value}
 
-        return self._wrap_agent_mutation(workflow_id, _do, need_object_info=False)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="set_node_field", parameters={"node_id": str(node_id)}, need_object_info=False)
 
     def agent_delete_nodes(self, workflow_id: str, node_ids: list[int | str]) -> tuple[dict[str, Any], dict[str, Any], str]:
         def _do(state: DocState, _: dict[str, Any]) -> dict[str, Any]:
@@ -987,7 +1051,7 @@ class CrdtWorkflowManager:
                         self._remove_link_unlocked(state, lid)
             return {"removed_nodes": removed}
 
-        return self._wrap_agent_mutation(workflow_id, _do, need_object_info=False)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="delete_node", parameters={"node_ids": [str(nid) for nid in node_ids]}, need_object_info=False)
 
     def agent_clear(self, workflow_id: str) -> tuple[dict[str, Any], dict[str, Any], str]:
         def _do(state: DocState, _: dict[str, Any]) -> dict[str, Any]:
@@ -1000,7 +1064,7 @@ class CrdtWorkflowManager:
             state.user_node_ids.clear()
             return {"cleared": True}
 
-        return self._wrap_agent_mutation(workflow_id, _do, need_object_info=False)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="clear_canvas", need_object_info=False)
 
     def agent_add_group(
         self,
@@ -1031,7 +1095,7 @@ class CrdtWorkflowManager:
             state.meta["groups"] = groups
             return grp
 
-        return self._wrap_agent_mutation(workflow_id, _do, need_object_info=False)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="add_group", need_object_info=False)
 
     def agent_delete_group(self, workflow_id: str, group_id_or_title: int | str) -> tuple[dict[str, Any], dict[str, Any], str]:
         def _do(state: DocState, _: dict[str, Any]) -> dict[str, Any]:
@@ -1047,7 +1111,7 @@ class CrdtWorkflowManager:
             state.meta["groups"] = kept
             return {"removed_groups": removed}
 
-        return self._wrap_agent_mutation(workflow_id, _do, need_object_info=False)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="delete_group", need_object_info=False)
 
     def agent_insert_workflow(
         self,
@@ -1134,7 +1198,7 @@ class CrdtWorkflowManager:
             state.meta["last_link_id"] = next_lid
             return {"inserted_nodes": added_nodes, "inserted_links": added_links}
 
-        return self._wrap_agent_mutation(workflow_id, _do)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="insert_workflow")
 
     def agent_edit_subgraph_widget(
         self,
@@ -1163,7 +1227,7 @@ class CrdtWorkflowManager:
             wmap[widget_name] = copy.deepcopy(value)
             return {"subgraph_id": subgraph_id, "node_id": nid, "widget": widget_name, "value": value}
 
-        return self._wrap_agent_mutation(workflow_id, _do)
+        return self._wrap_agent_mutation(workflow_id, _do, operation="edit_subgraph_widget")
 
     # ------------------------------------------------------------------
     # Inspection & Prompt Compilation

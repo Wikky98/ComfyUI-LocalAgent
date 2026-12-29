@@ -397,6 +397,9 @@ def format_action_footer(reports: list[dict]) -> str:
         name = str(r["tool"]).replace("`", "'")[:64]
         if multiple_workflows:
             name += " @ " + str(r.get("workflow_id", "")).replace("`", "'")[:64]
+        if r.get("protection_blocked"):
+            reason = str(r.get("protection_reason") or "bloque protegido").replace("`", "'")[:300]
+            changes.append(f"bloqueada antes de modificar: {reason}")
         detail = f" ({'; '.join(changes)})" if changes else ""
         lines.append(f"- `{name}`: {labels.get(r['status'], r['status'])}{detail}.")
     if len(reports) > 12:
