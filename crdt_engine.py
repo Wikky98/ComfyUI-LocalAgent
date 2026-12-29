@@ -1184,6 +1184,22 @@ class CrdtWorkflowManager:
                     out.append(entry)
             return out
 
+    def capture_action_snapshot(self, workflow_id: str) -> dict[str, Any]:
+        """Read the existing document under lock; never seed or modify it."""
+        with self._lock:
+            state = self._docs.get(workflow_id)
+            if state is None or not state.seeded:
+                raise ValueError("workflow_not_seeded")
+            return {
+                "workflow_id": workflow_id,
+                "seq": state.seq,
+                "lineage_seq": state.lineage_seq,
+                "nodes": _to_plain(state.nodes),
+                "links": _to_plain(state.links),
+                "groups": _to_plain(state.meta.get("groups")) or [],
+                "definitions": _to_plain(state.definitions),
+            }
+
     def export_summary(
         self,
         workflow_id: str,

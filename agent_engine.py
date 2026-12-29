@@ -25,6 +25,9 @@ from .crdt_engine import CrdtWorkflowManager
 from .llm_client import ToolCallChunk, stream_llm
 from .storage import AgentStorage
 from .workflow_validation import format_validation_footer, validate_canvas
+from .action_verification import (
+    AUDITED_TOOLS, GRAPH_TOOLS, capture, format_action_footer, verify_graph_action, verify_run,
+)
 
 logger = logging.getLogger("ComfyUI-LocalAgent")
 
@@ -397,6 +400,7 @@ class LocalAgentEngine:
         full_text_parts: list[str] = []
         thinking_entries: list[dict[str, Any]] = []
         tool_summaries: list[dict[str, Any]] = []
+        action_reports: list[dict[str, Any]] = []
         total_usage = {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -564,6 +568,12 @@ class LocalAgentEngine:
                                 "type": "agent_message_delta",
                                 "data": {"delta": footer, "message_id": msg_id, "thread_id": thread_id},
                             })
+                        action_footer = format_action_footer(action_reports)
+                        full_text_parts.append(action_footer)
+                        await self.broadcast({
+                            "type": "agent_message_delta",
+                            "data": {"delta": action_footer, "message_id": msg_id, "thread_id": thread_id},
+                        })
                         break
                     if final_only:
                         raise RuntimeError(
@@ -615,6 +625,8 @@ class LocalAgentEngine:
                     )
                     ok = True
                     meta: dict[str, Any] = {}
+                    audited_workflow_id = tool_ctx.workflow_id
+                    before_action = capture(self.crdt, audited_workflow_id) if tc.name in GRAPH_TOOLS else None
                     try:
                         result_obj, meta = await execute_tool(tc.name, tc.arguments, tool_ctx)
                         if tc.name == "get_canvas":
@@ -627,6 +639,13 @@ class LocalAgentEngine:
                         if isinstance(result_obj, dict) and (result_obj.get("error") or result_obj.get("ok") is False):
                             ok = False
                     except asyncio.CancelledError:
+                        if tc.name in GRAPH_TOOLS:
+                            action_reports.append(verify_graph_action(
+                                tc.name, tc.arguments, {"cancelled": True}, meta, before_action,
+                                capture(self.crdt, audited_workflow_id), audited_workflow_id,
+                            ))
+                        elif tc.name == "run_workflow":
+                            action_reports.append(verify_run({"cancelled": True}, audited_workflow_id))
                         dur_ms = max(1, int((time.monotonic() - started) * 1000))
                         await asyncio.shield(
                             self.broadcast(
@@ -648,6 +667,22 @@ class LocalAgentEngine:
                     except Exception as e:
                         ok = False
                         result_obj = {"error": str(e)}
+
+                    if tc.name in AUDITED_TOOLS:
+                        actual_result = result_obj if isinstance(result_obj, dict) else {}
+                        if tc.name in GRAPH_TOOLS:
+                            verification = verify_graph_action(
+                                tc.name, tc.arguments, actual_result, meta, before_action,
+                                capture(self.crdt, audited_workflow_id), audited_workflow_id,
+                            )
+                        else:
+                            verification = verify_run(actual_result, audited_workflow_id)
+                        action_reports.append(verification)
+                        # Evidence first so it survives large tool-result truncation.
+                        result_obj = {"action_verification": verification, **actual_result}
+                        if verification.get("graph_changed"):
+                            canvas_inspected_or_edited = True
+                            canvas_changed_this_round = True
 
                     dur_ms = max(1, int((time.monotonic() - started) * 1000))
                     status_str = "success" if ok else "error"
@@ -718,6 +753,8 @@ class LocalAgentEngine:
         except asyncio.CancelledError:
             final_status = "interrupted"
             notice = "\n\n*[已停止生成]*"
+            if action_reports:
+                notice += format_action_footer(action_reports)
             full_text_parts.append(notice)
             await self.broadcast(
                 {
@@ -729,6 +766,8 @@ class LocalAgentEngine:
             logger.exception("LocalAgent turn failed")
             final_status = "error"
             err_text = f"\n\n**错误**: {e}"
+            if action_reports:
+                err_text += format_action_footer(action_reports)
             full_text_parts.append(err_text)
             await self.broadcast(
                 {
@@ -800,6 +839,15 @@ class LocalAgentEngine:
             "proof of native validation or execution. Do not claim a successful run without a "
             "completed successful run_workflow result. Do not claim an edit without a tool result. "
             "A queued, still-running, cancelled or failed operation is not completed.",
+            "Every graph edit and run tool returns action_verification from the backend. "
+            "Only status verified confirms a simple graph postcondition; observed means a "
+            "difference was detected but the exact operation was not verified. Explicitly "
+            "state no_change, unverified, not_confirmed, unexpected_changes, failed or cancelled "
+            "when applicable; never claim these were successful changes. Do not automatically "
+            "repeat a mutation just because its verification is uncertain. A node field or link "
+            "changed by a tool is not permission to change unrelated nodes or links. "
+            "Only execution_succeeded confirms ComfyUI reported completed execution; queued "
+            "and still_running do not. Verification concerns backend state, not frontend acknowledgement.",
         ]
         if body.get("attachments"):
             img_names = [str(a) for a in body["attachments"] if os.path.splitext(str(a))[1].lower() in VIEWABLE_EXTS]
