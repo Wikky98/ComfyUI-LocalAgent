@@ -33,6 +33,8 @@ class StreamEvent:
     usage: dict[str, int] | None = None
     thinking_block: dict[str, Any] | None = None
     finish_reason: str | None = None
+    # Separate sparse counts for terminal metrics; keep the public usage payload intact.
+    measured_usage: dict[str, int] | None = None
 
 
 def _openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -247,6 +249,7 @@ async def _stream_openai(
     pending_calls: dict[int, dict[str, str]] = {}
     finish_reason: str | None = None
     stream_done = False
+    measured: dict[str, int] = {}
     usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -277,6 +280,10 @@ async def _stream_openai(
 
                 if isinstance(chunk.get("usage"), dict):
                     u = chunk["usage"]
+                    for raw, key in (("prompt_tokens","input_tokens"), ("completion_tokens","output_tokens"),
+                                     ("total_tokens","total_tokens")):
+                        if type(u.get(raw)) is int and u[raw] >= 0:
+                            measured[key] = u[raw]
                     usage["input_tokens"] = int(u.get("prompt_tokens") or 0)
                     usage["output_tokens"] = int(u.get("completion_tokens") or 0)
                     usage["total_tokens"] = int(u.get("total_tokens") or (usage["input_tokens"] + usage["output_tokens"]))
@@ -335,7 +342,7 @@ async def _stream_openai(
             ),
         )
 
-    yield StreamEvent(kind="usage", usage=usage)
+    yield StreamEvent(kind="usage", usage=usage, measured_usage=measured)
     yield StreamEvent(kind="done", finish_reason=finish_reason)
 
 
@@ -387,6 +394,7 @@ async def _stream_anthropic(
     finish_reason: str | None = None
     stream_done = False
     invalid_arguments = False
+    measured: dict[str, int] = {}
     usage: dict[str, int] = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -417,6 +425,9 @@ async def _stream_anthropic(
                 ev_type = ev.get("type")
                 if ev_type == "message_start":
                     u = (ev.get("message") or {}).get("usage") or {}
+                    for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+                        if type(u.get(key)) is int and u[key] >= 0:
+                            measured[key] = u[key]
                     usage["input_tokens"] = int(u.get("input_tokens") or 0)
                     usage["cache_read_input_tokens"] = int(u.get("cache_read_input_tokens") or 0)
                     usage["cache_creation_input_tokens"] = int(u.get("cache_creation_input_tokens") or 0)
@@ -425,6 +436,8 @@ async def _stream_anthropic(
                     if isinstance(reason, str) and reason:
                         finish_reason = reason
                     u = ev.get("usage") or {}
+                    if type(u.get("output_tokens")) is int and u["output_tokens"] >= 0:
+                        measured["output_tokens"] = u["output_tokens"]
                     if "output_tokens" in u:
                         usage["output_tokens"] = int(u["output_tokens"] or 0)
                 elif ev_type == "content_block_start":
@@ -502,8 +515,12 @@ async def _stream_anthropic(
         finish_reason = "invalid_tool_arguments"
     elif not stream_done and not finish_reason:
         finish_reason = "incomplete_stream"
+    # The Anthropic adapter receives cache counts separately from uncached input.
+    if "input_tokens" in measured:
+        measured["input_tokens"] += sum(measured.get(k, 0) for k in
+                                        ("cache_creation_input_tokens", "cache_read_input_tokens"))
     usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
-    yield StreamEvent(kind="usage", usage=usage)
+    yield StreamEvent(kind="usage", usage=usage, measured_usage=measured)
     yield StreamEvent(kind="done", finish_reason=finish_reason)
 
 

@@ -26,6 +26,7 @@ from .llm_client import ToolCallChunk, stream_llm
 from .storage import AgentStorage
 from .workflow_validation import format_validation_footer, validate_canvas
 from .block_protection import ProtectionBlocked, parse_turn_rules, format_protection_footer
+from .turn_metrics import TurnMetrics, window_chars
 from .response_integrity import history_prose, prose, response_text
 from .action_verification import (
     AUDITED_TOOLS, GRAPH_TOOLS, capture, format_action_footer, verify_graph_action, verify_run,
@@ -441,6 +442,7 @@ class LocalAgentEngine:
         full_text_parts: list[str] = []
         thinking_entries: list[dict[str, Any]] = []
         tool_summaries: list[dict[str, Any]] = []
+        metrics = TurnMetrics()
         action_reports: list[dict[str, Any]] = []
         total_usage = {
             "input_tokens": 0,
@@ -468,7 +470,7 @@ class LocalAgentEngine:
                 )
 
             system_prompt = self._build_system_prompt(cfg, workflow_id, body)
-            llm_messages = self._build_llm_history(thread_id, body)
+            llm_messages = self._build_llm_history(thread_id, body, metrics)
 
             async def _ask_and_wait(ask_payload: dict[str, Any]) -> dict[str, Any]:
                 ask_id = ask_payload["ask_id"]
@@ -530,8 +532,9 @@ class LocalAgentEngine:
                 round_thinking_blocks: list[dict[str, Any]] = []
                 round_tool_calls: list[ToolCallChunk] = []
                 finish_reason: str | None = None
-                round_output_tokens = 0
+                round_output_tokens = "N/D"
 
+                metrics.begin_round()
                 async for ev in stream_llm(
                     profile=profile,
                     system_prompt=system_prompt,
@@ -558,7 +561,9 @@ class LocalAgentEngine:
                     elif ev.kind == "tool_call" and ev.tool_call:
                         round_tool_calls.append(ev.tool_call)
                     elif ev.kind == "usage" and ev.usage:
-                        round_output_tokens = int(ev.usage.get("output_tokens") or 0)
+                        measured = getattr(ev, "measured_usage", None)
+                        metrics.usage(ev.usage if measured is None else measured)
+                        round_output_tokens = str(metrics.calls[-1].get("output_tokens", "N/D"))
                         for k in total_usage:
                             total_usage[k] += int(ev.usage.get(k) or 0)
                     elif ev.kind == "done":
@@ -572,7 +577,7 @@ class LocalAgentEngine:
 
                 assistant_round_text = "".join(round_text)
                 logger.info(
-                    "LocalAgent round=%d final_only=%s finish=%s output_tokens=%d "
+                    "LocalAgent round=%d final_only=%s finish=%s output_tokens=%s "
                     "max_tokens=%s text_chars=%d thinking_chars=%d calls=%d",
                     _round + 1, final_only, finish_reason or "unknown", round_output_tokens,
                     profile.get("max_tokens"), len(assistant_round_text),
@@ -671,6 +676,7 @@ class LocalAgentEngine:
                     audited_workflow_id = tool_ctx.workflow_id
                     before_action = capture(self.crdt, audited_workflow_id) if tc.name in GRAPH_TOOLS else None
                     try:
+                        metrics.tools["started"] += 1
                         result_obj, meta = await execute_tool(tc.name, tc.arguments, tool_ctx)
                         if tc.name == "get_canvas":
                             canvas_inspected_or_edited = True
@@ -682,6 +688,7 @@ class LocalAgentEngine:
                         if isinstance(result_obj, dict) and (result_obj.get("error") or result_obj.get("ok") is False):
                             ok = False
                     except asyncio.CancelledError:
+                        metrics.tools["cancelled"] += 1
                         if tc.name in GRAPH_TOOLS:
                             action_reports.append(verify_graph_action(
                                 tc.name, tc.arguments, {"cancelled": True}, meta, before_action,
@@ -711,6 +718,7 @@ class LocalAgentEngine:
                         ok = False
                         result_obj = {"error": str(e)}
 
+                    metrics.tool_result(result_obj if isinstance(result_obj, dict) else {})
                     if tc.name in AUDITED_TOOLS:
                         actual_result = result_obj if isinstance(result_obj, dict) else {}
                         if tc.name in GRAPH_TOOLS:
@@ -824,6 +832,10 @@ class LocalAgentEngine:
                 }
             )
         finally:
+            try:
+                logger.info("%s", metrics.render(workflow_id, active.turn_id, final_status, action_reports))
+            except Exception:
+                logger.debug("LocalAgent metrics unavailable")
             final_text = "".join(full_text_parts)
             self.storage.update_message(
                 msg_id,
@@ -945,8 +957,9 @@ class LocalAgentEngine:
         parts.append("\nCurrent workspace context:\n" + "\n".join(ctx_lines))
         return "\n".join(parts)
 
-    def _build_llm_history(self, thread_id: str, latest_body: dict[str, Any]) -> list[dict[str, Any]]:
+    def _build_llm_history(self, thread_id: str, latest_body: dict[str, Any], metrics: TurnMetrics | None = None) -> list[dict[str, Any]]:
         rows = self.storage.get_messages(thread_id)
+        raw_lengths = []
         history: list[dict[str, Any]] = []
         for row in rows:
             if row["status"] == "streaming":
@@ -954,12 +967,20 @@ class LocalAgentEngine:
             role = row["role"]
             content_obj = row.get("content") or {}
             text = str(content_obj.get("text") or "")
+            original_length = len(text)
             if role == "assistant":
                 text = history_prose(text)
             current_workflow = latest_body.get("_local_agent_active_workflow_id")
             historical_workflow = row.get("workflow_id")
-            if text and current_workflow and historical_workflow and historical_workflow != current_workflow:
-                text = f"[Previous canvas: {historical_workflow}]\n{text}"
+            prefix = ""
+            if current_workflow and historical_workflow and historical_workflow != current_workflow:
+                prefix = f"[Previous canvas: {historical_workflow}]\n"
+            if original_length and role in ("user", "assistant"):
+                raw_lengths.append((role, original_length + len(prefix)))
+            elif role == "user" and content_obj.get("attachments"):
+                raw_lengths.append((role, len("[Attached file(s)]")))
+            if text:
+                text = prefix + text
             if role == "user" and (text or content_obj.get("attachments")):
                 entry: dict[str, Any] = {"role": "user", "text": text or "[Attached file(s)]"}
                 if content_obj.get("attachments"):
@@ -982,6 +1003,11 @@ class LocalAgentEngine:
             # Ensure conversation starts with a user turn (required by Anthropic)
             while len(history) > 1 and history[0]["role"] != "user":
                 history.pop(0)
+
+        if metrics is not None:
+            metrics.before = window_chars(raw_lengths, MAX_HISTORY_MESSAGES, MAX_HISTORY_CHARS)
+            metrics.after = sum(len(m["text"]) for m in history)
+            metrics.messages = len(history)
 
         # Load images for up to the 2 most recent user turns carrying attachments
         attached_turns = 0
