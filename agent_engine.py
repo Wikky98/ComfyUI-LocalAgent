@@ -806,6 +806,7 @@ class LocalAgentEngine:
                             raise asyncio.CancelledError()
                         local_answer = inspected_reply(
                             body, result_obj, lambda: capture(self.crdt, workflow_id),
+                            catalog_loader=get_local_object_info,
                         )
                         if local_answer:
                             trace.row["local_reply"] = True
@@ -827,7 +828,7 @@ class LocalAgentEngine:
                             raise asyncio.CancelledError()
                         local_answer = verified_reply(
                             body, tc.arguments, action_reports[0], before_action,
-                            capture(self.crdt, workflow_id),
+                            capture(self.crdt, workflow_id), catalog_loader=get_local_object_info,
                         )
                         if local_answer:
                             trace.row["local_reply"] = True
