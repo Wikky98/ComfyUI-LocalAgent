@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_action_verification as av
 import test_response_integrity as integrity
 from action_verification import verify_graph_action
-from verified_reply import verified_reply
+from verified_reply import inspected_reply, verified_reply
 
 PROMPT = ("Modificá exclusivamente el ancho del nodo ImageScale ID 5 de 1600 a 1536.\n\n"
           "Conservá todas las conexiones existentes.\nNo ejecutes el workflow.\n\n"
@@ -177,3 +177,136 @@ class ReplyTests(unittest.TestCase):
     def test_other_tool_or_extra_read(self):
         self.assertEqual(self.replay(reads=1, read_tool="search_nodes")[0], 3)
         self.assertEqual(self.replay(reads=2)[0], 4)
+
+    def already_set(self):
+        self.before["nodes"]["5"]["widgets"]["width"] = 1536.0
+        self.report = verify_graph_action("set_widget", self.args, {}, av.meta(),
+                                          self.before, self.after, "A")
+        self.assertEqual(self.report["reason"], "requested_state_already_present")
+
+    def test_no_change_direct(self):
+        self.already_set()
+        count, text, logs = self.replay(PROMPT.replace(" de 1600", ""))
+        self.assertEqual(count, 1)
+        self.assertIn('"local_outcome":"no_change"', logs)
+        self.assertIn('"local_reply":true', logs)
+        self.assertIn("ediciones_verificadas=0", logs)
+        self.assertNotIn("actualizado", text)
+        for item in ("ya era 1536", "Grafo incompleto", "Acciones registradas", "Protección temporal"):
+            self.assertEqual(text.count(item), 1)
+
+    def test_no_change_stale_source(self):
+        self.already_set()
+        count, text, logs = self.replay()
+        self.assertEqual(count, 1)
+        self.assertIn("ya era 1536", text)
+        self.assertIn("(1600) no coincidía", text)
+        self.assertNotIn("de 1600 a 1536", text)
+
+    def test_no_change_after_read(self):
+        self.already_set()
+        count, text, logs = self.replay(reads=1)
+        self.assertEqual(count, 2)
+        self.assertIn("ya era 1536", text)
+        self.assertIn('"local_outcome":"no_change"', logs)
+
+    def test_no_change_without_evidence(self):
+        self.after["nodes"]["5"]["widgets"]["width"] = 1600
+        count, text, logs = self.replay()
+        self.assertEqual(count, 2)
+        self.assertNotIn("local_reply", logs)
+        self.assertNotIn("ya era", text)
+
+    def test_no_change_bad_report(self):
+        self.already_set()
+        for change in ({"reason": "no_graph_change_observed"}, {"graph_changed": True},
+                       {"graph_changed": None}, {"protection_blocked": True}, {"status": "verified"}):
+            with patch.dict(self.report, change):
+                self.assertIsNone(self.reply())
+
+    def test_no_change_race(self):
+        self.already_set()
+        self.assertEqual(self.replay(race=True)[0], 2)
+        self.assertEqual(self.replay(reads=1, inspection={"seq": 6})[0], 3)
+
+    def test_no_change_conflicting_value(self):
+        self.already_set()
+        self.after["nodes"]["5"]["widgets"]["width"] = 1280
+        self.assertIsNone(self.reply())
+
+    def test_no_change_compound(self):
+        self.already_set()
+        self.assertEqual(self.replay(PROMPT + " Agregá otro nodo.")[0], 2)
+
+    def test_no_change_blocked(self):
+        self.already_set()
+        count, text, logs = self.replay(blocked=True)
+        self.assertEqual(count, 2)
+        self.assertNotIn("local_reply", logs)
+
+    def test_verified_outcome(self):
+        self.assertIn('"local_outcome":"verified"', self.replay()[2])
+
+    def inspection(self, **changes):
+        return dict({"workflow_id": "A", "seq": 7, "nodes": [
+            {"type": "ImageScale", "id": 5, "widgets": {"width": 1536.0}}]}, **changes)
+
+    def test_local_read_only(self):
+        self.already_set()
+        text = PROMPT.replace(" de 1600", "")
+        count, answer, logs = self.replay(text, reads=1, inspection=self.inspection())
+        self.assertEqual(count, 1)
+        self.assertIn('"local_outcome":"already_present"', logs)
+        self.assertIn("ediciones_verificadas=0", logs)
+        self.assertNotIn('"name":"set_widget"', logs)
+        for marker in ("ya era 1536", "Grafo incompleto", "Acciones registradas",
+                       "ninguna edición ni ejecución", "Protección temporal"):
+            self.assertEqual(answer.count(marker), 1)
+
+    def test_read_stale_start_value(self):
+        self.already_set()
+        count, answer, _ = self.replay(reads=1, inspection=self.inspection())
+        self.assertEqual(count, 1)
+        self.assertIn("(1600) no coincidía", answer)
+
+    def test_read_different_value_continues_edit(self):
+        data = self.inspection()
+        data["nodes"][0]["widgets"]["width"] = 1600
+        count, answer, logs = self.replay(reads=1, inspection=data)
+        self.assertEqual(count, 2)
+        self.assertIn('"local_outcome":"verified"', logs)
+        self.assertIn("1600 a 1536", answer)
+
+    def test_read_summary_not_enough(self):
+        body = {"content": PROMPT}
+        for snap in (None, self.before, dict(self.after, seq=9),
+                     dict(self.after, seq=7, workflow_id="B")):
+            self.assertIsNone(inspected_reply(body, self.inspection(), lambda: snap))
+
+    def test_read_missing_or_ambiguous_target(self):
+        row = self.inspection()["nodes"][0]
+        for rows in (None, [], [row, row], [dict(row, id=6)], [dict(row, type="Other")],
+                     [dict(row, widgets={"width": "1536"})], [dict(row, widgets=None)]):
+            self.assertIsNone(inspected_reply({"content": PROMPT}, self.inspection(nodes=rows),
+                                              lambda: self.fail("Unexpected snapshot")))
+
+    def test_read_extra_task(self):
+        self.already_set()
+        for body in ({"content": PROMPT + " Explicá el cambio."},
+                     {"content": PROMPT, "attachments": ["a"]},
+                     {"content": PROMPT, "workflow_references": ["A"]}):
+            self.assertIsNone(inspected_reply(body, self.inspection(), lambda: self.before))
+
+    def test_read_height(self):
+        self.before["nodes"]["5"]["widgets"] = {"height": 1536}
+        data = self.inspection()
+        data["nodes"][0]["widgets"] = {"height": 1536}
+        body = {"content": PROMPT.replace("ancho", "alto")}
+        self.assertIn("alto ya era 1536", inspected_reply(body, data, lambda: self.before))
+
+    def test_read_error_never_confirms(self):
+        self.already_set()
+        for key in ("error", "protection_blocked", "cancelled"):
+            count, answer, logs = self.replay(reads=1, inspection=self.inspection(**{key: True}))
+            self.assertEqual(count, 3)
+            self.assertNotIn("local_reply", logs)

@@ -27,7 +27,7 @@ from .storage import AgentStorage
 from .workflow_validation import format_validation_footer, validate_canvas
 from .block_protection import ProtectionBlocked, parse_turn_rules, format_protection_footer
 from .round_metrics import RoundTrace
-from .verified_reply import verified_reply
+from .verified_reply import inspected_reply, verified_reply
 from .turn_metrics import TurnMetrics, window_chars
 from .response_integrity import history_prose, prose, response_text
 from .action_verification import (
@@ -801,6 +801,17 @@ class LocalAgentEngine:
                         and not result_obj.get("cancelled") and not result_obj.get("protection_blocked")
                         and type(result_obj.get("seq")) is int):
                     initial_read_seq = result_obj["seq"]
+                    if finish_reason in {"tool_calls", "tool_use", "stop", "end_turn"}:
+                        if active.cancel_event.is_set():
+                            raise asyncio.CancelledError()
+                        local_answer = inspected_reply(
+                            body, result_obj, lambda: capture(self.crdt, workflow_id),
+                        )
+                        if local_answer:
+                            trace.row["local_reply"] = True
+                            trace.row["local_outcome"] = "already_present"
+                            await publish_answer(local_answer)
+                            break
 
                 if canvas_changed_this_round:
                     report = validate_canvas(self.crdt, tool_ctx.workflow_id, get_local_object_info)
@@ -809,7 +820,7 @@ class LocalAgentEngine:
                                   and before_action.get("seq") == initial_read_seq)
                     if ((_round == 0 or after_read) and len(round_tool_calls) == 1 and not pending_inspect
                             and tc.name == "set_widget" and ok and len(action_reports) == 1
-                            and action_reports[0].get("status") == "verified"
+                            and action_reports[0].get("status") in {"verified", "no_change"}
                             and tool_ctx.workflow_id == workflow_id
                             and finish_reason in {"tool_calls", "tool_use", "stop", "end_turn"}):
                         if active.cancel_event.is_set():
@@ -820,6 +831,7 @@ class LocalAgentEngine:
                         )
                         if local_answer:
                             trace.row["local_reply"] = True
+                            trace.row["local_outcome"] = action_reports[0]["status"]
                             await publish_answer(local_answer, report)
                             break
                     llm_messages.append({
