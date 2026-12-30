@@ -27,6 +27,7 @@ from .storage import AgentStorage
 from .workflow_validation import format_validation_footer, validate_canvas
 from .block_protection import ProtectionBlocked, parse_turn_rules, format_protection_footer
 from .round_metrics import RoundTrace
+from .verified_reply import verified_reply
 from .turn_metrics import TurnMetrics, window_chars
 from .response_integrity import history_prose, prose, response_text
 from .action_verification import (
@@ -460,6 +461,32 @@ class LocalAgentEngine:
             status = status_fn(workflow_id) if status_fn else None
             return format_protection_footer(status) if status else ""
 
+        async def publish_answer(raw, report=None):
+            # Validate complete text before any prose reaches the UI.
+            # Tool and thinking events continue to stream independently.
+            answer = response_text(raw, action_reports)
+            trace.row["answer_chars"] = len(answer)
+            full_text_parts.append(answer)
+            await self.broadcast({
+                "type": "agent_message_delta",
+                "data": {"delta": answer, "message_id": msg_id, "thread_id": thread_id},
+            })
+            if canvas_inspected_or_edited and report is None:
+                report = validate_canvas(self.crdt, tool_ctx.workflow_id, get_local_object_info)
+            if report is not None:
+                footer = format_validation_footer(report)
+                full_text_parts.append(footer)
+                await self.broadcast({
+                    "type": "agent_message_delta",
+                    "data": {"delta": footer, "message_id": msg_id, "thread_id": thread_id},
+                })
+            action_footer = format_action_footer(action_reports) + protection_footer()
+            full_text_parts.append(action_footer)
+            await self.broadcast({
+                "type": "agent_message_delta",
+                "data": {"delta": action_footer, "message_id": msg_id, "thread_id": thread_id},
+            })
+
         try:
             for frame in draft_sync_frames or []:
                 await self.broadcast(frame)
@@ -513,6 +540,7 @@ class LocalAgentEngine:
             )
 
             max_rounds = max(1, int(cfg.get("max_tool_rounds") or 20))
+            initial_read_seq = None
             final_only = False
             canvas_inspected_or_edited = False
             # At most one extra generation to close the turn, with no tools.
@@ -596,29 +624,7 @@ class LocalAgentEngine:
                     )
                 if not round_tool_calls:
                     if assistant_round_text.strip() and not truncated:
-                        # Validate complete text before any prose reaches the UI.
-                        # Tool and thinking events continue to stream independently.
-                        answer = response_text(assistant_round_text, action_reports)
-                        trace.row["answer_chars"] = len(answer)
-                        full_text_parts.append(answer)
-                        await self.broadcast({
-                            "type": "agent_message_delta",
-                            "data": {"delta": answer, "message_id": msg_id, "thread_id": thread_id},
-                        })
-                        if canvas_inspected_or_edited:
-                            report = validate_canvas(self.crdt, tool_ctx.workflow_id, get_local_object_info)
-                            footer = format_validation_footer(report)
-                            full_text_parts.append(footer)
-                            await self.broadcast({
-                                "type": "agent_message_delta",
-                                "data": {"delta": footer, "message_id": msg_id, "thread_id": thread_id},
-                            })
-                        action_footer = format_action_footer(action_reports) + protection_footer()
-                        full_text_parts.append(action_footer)
-                        await self.broadcast({
-                            "type": "agent_message_delta",
-                            "data": {"delta": action_footer, "message_id": msg_id, "thread_id": thread_id},
-                        })
+                        await publish_answer(assistant_round_text)
                         break
                     if final_only:
                         raise RuntimeError(
@@ -787,8 +793,35 @@ class LocalAgentEngine:
                     if meta.get("_inspect_images"):
                         pending_inspect.append((tc.name, meta["_inspect_images"]))
 
+                # Permit exactly one successful, read-only inspection before the edit.
+                if (_round == 0 and len(round_tool_calls) == 1 and tc.name == "get_canvas"
+                        and ok and not pending_inspect and not canvas_changed_this_round
+                        and tool_ctx.workflow_id == workflow_id and isinstance(result_obj, dict)
+                        and result_obj.get("workflow_id") == workflow_id
+                        and not result_obj.get("cancelled") and not result_obj.get("protection_blocked")
+                        and type(result_obj.get("seq")) is int):
+                    initial_read_seq = result_obj["seq"]
+
                 if canvas_changed_this_round:
                     report = validate_canvas(self.crdt, tool_ctx.workflow_id, get_local_object_info)
+                    after_read = (_round == 1 and initial_read_seq is not None
+                                  and tc.name == "set_widget" and before_action is not None
+                                  and before_action.get("seq") == initial_read_seq)
+                    if ((_round == 0 or after_read) and len(round_tool_calls) == 1 and not pending_inspect
+                            and tc.name == "set_widget" and ok and len(action_reports) == 1
+                            and action_reports[0].get("status") == "verified"
+                            and tool_ctx.workflow_id == workflow_id
+                            and finish_reason in {"tool_calls", "tool_use", "stop", "end_turn"}):
+                        if active.cancel_event.is_set():
+                            raise asyncio.CancelledError()
+                        local_answer = verified_reply(
+                            body, tc.arguments, action_reports[0], before_action,
+                            capture(self.crdt, workflow_id),
+                        )
+                        if local_answer:
+                            trace.row["local_reply"] = True
+                            await publish_answer(local_answer, report)
+                            break
                     llm_messages.append({
                         "role": "user",
                         "text": "[Backend structural validation after tool operations; read-only evidence, "
